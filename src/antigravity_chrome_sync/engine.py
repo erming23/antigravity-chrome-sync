@@ -32,6 +32,8 @@ from antigravity_chrome_sync.drive_client import DriveClient, DriveError, _norma
 from antigravity_chrome_sync.git_capsule import (
     CapsuleError,
     _copy_sanitized_snapshot_files,
+    _git_identity_env,
+    _git_safe_config_args,
     _norm_path_key,
     build_capsule,
     create_backup_zip,
@@ -53,6 +55,7 @@ from antigravity_chrome_sync.models import (
     LeaseState,
     PendingWorktree,
     ProjectConfig,
+    ProjectRuntimeState,
     StderrLogger,
     TokenHealth,
     redact_secrets,
@@ -80,7 +83,24 @@ class EngineError(Exception):
         self.details: dict[str, Any] = dict(details) if details else {}
 
 
-def _run_git_text(args: Sequence[str], *, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+_WINDOWS_RESERVED_PROJECT_NAMES = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_WINDOWS_ILLEGAL_NAME_CHARS = frozenset(':*?"<>|')
+
+
+def _run_git_text(
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 60.0,
+) -> subprocess.CompletedProcess[str]:
+    child_env = clean_git_env() if env is None else dict(env)
     return subprocess.run(
         ["git", *args],
         capture_output=True,
@@ -88,19 +108,76 @@ def _run_git_text(args: Sequence[str], *, timeout: float = 60.0) -> subprocess.C
         encoding="utf-8",
         errors="replace",
         stdin=subprocess.DEVNULL,
-        env=clean_git_env(),
+        env=child_env,
         timeout=timeout,
     )
 
 
+def _resolve_optional_repo_root(repo_root: str | Path | None) -> Path | None:
+    from antigravity_chrome_sync.config_store import normalize_effective_repo_root
+
+    if repo_root is not None and str(repo_root).strip():
+        return resolve_repo_root(Path(repo_root))
+    return normalize_effective_repo_root(None)
+
+
+def _is_drive_move_permission_error(exc: DriveError) -> bool:
+    if exc.code in {ErrorCode.AUTH_ERROR, ErrorCode.TOKEN_EXPIRED}:
+        return False
+    if getattr(exc, "status_code", None) == 403:
+        return True
+    if exc.code == ErrorCode.PERMISSION_SYNC_ERROR:
+        return True
+    msg_lower = (exc.message or "").lower()
+    return any(
+        token in msg_lower
+        for token in (
+            "http 403",
+            "(403)",
+            "status 403",
+            "insufficientpermissions",
+            "cannot modify parents",
+            "permission denied",
+            "forbidden",
+        )
+    )
+
+
 def _validate_project_name(name: str) -> str:
-    clean = (name or "").strip()
-    if not clean:
-        raise EngineError(ErrorCode.INVALID_ARGS, "Project name must not be empty")
-    if "/" in clean or "\\" in clean or ".." in clean or clean.startswith(".") or clean.startswith("-"):
+    raw = "" if name is None else str(name)
+    if not raw or not raw.strip():
+        raise EngineError(ErrorCode.INVALID_ARGS, "Project name must not be empty", details={"name": raw})
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         raise EngineError(
             ErrorCode.INVALID_ARGS,
-            f"Invalid project name '{clean}': must not contain path separators, '..', or leading '.' or '-'",
+            f"Invalid project name {raw!r}: must not contain ASCII control characters",
+            details={"name": raw},
+        )
+    if raw.endswith(".") or raw.endswith(" "):
+        raise EngineError(
+            ErrorCode.INVALID_ARGS,
+            f"Invalid project name {raw!r}: must not end with a trailing dot or space",
+            details={"name": raw},
+        )
+    clean = raw.strip()
+    if (
+        "/" in clean
+        or "\\" in clean
+        or ".." in clean
+        or clean.startswith(".")
+        or clean.startswith("-")
+        or any(ch in _WINDOWS_ILLEGAL_NAME_CHARS for ch in clean)
+    ):
+        raise EngineError(
+            ErrorCode.INVALID_ARGS,
+            f"Invalid project name '{clean}': must not contain path separators, Windows illegal characters, '..', or leading '.' or '-'",
+            details={"name": clean},
+        )
+    stem = clean.split(".", 1)[0].strip().upper()
+    if stem in _WINDOWS_RESERVED_PROJECT_NAMES:
+        raise EngineError(
+            ErrorCode.INVALID_ARGS,
+            f"Invalid project name '{clean}': '{stem}' is a reserved Windows device name",
             details={"name": clean},
         )
     return clean
@@ -119,7 +196,7 @@ class HandoffEngine:
         drive_client: DriveClient | None = None,
         orca_bridge: OrcaBridge | None = None,
     ) -> None:
-        self.repo_root = resolve_repo_root(Path(repo_root) if repo_root else None)
+        self.repo_root: Path | None = _resolve_optional_repo_root(repo_root)
         self.data_dir = resolve_data_dir(data_dir, repo_root=self.repo_root)
         self.config_path = resolve_config_path(
             config_path,
@@ -167,7 +244,12 @@ class HandoffEngine:
     def _get_drive_client(self, config: Config) -> DriveClient:
         if self._injected_drive_client is not None:
             return self._injected_drive_client
-        return DriveClient(config, logger=self.logger, repo_root=self.repo_root)
+        return DriveClient(
+            config,
+            logger=self.logger,
+            repo_root=self.repo_root,
+            data_dir=self.data_dir,
+        )
 
     def _hook_markers(self, project_name: str) -> tuple[str, str]:
         return (
@@ -245,12 +327,11 @@ class HandoffEngine:
         data_posix = self.data_dir.resolve(strict=False).as_posix()
         cfg_posix = self.config_path.resolve(strict=False).as_posix()
 
-        src_dir = self.repo_root / "src"
-        py_path_prefix = (
-            f"PYTHONPATH={shlex.quote(src_dir.as_posix())} "
-            if (src_dir / "antigravity_chrome_sync").is_dir()
-            else ""
-        )
+        py_path_prefix = ""
+        if self.repo_root is not None:
+            src_dir = self.repo_root / "src"
+            if (src_dir / "antigravity_chrome_sync").is_dir():
+                py_path_prefix = f"PYTHONPATH={shlex.quote(src_dir.as_posix())} "
 
         cmd_line = (
             "(unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY "
@@ -259,7 +340,7 @@ class HandoffEngine:
             f"--data-dir {shlex.quote(data_posix)} --config {shlex.quote(cfg_posix)} "
             f"push --project {shlex.quote(project.name)} --json) >/dev/null 2>&1 &"
         )
-        block = f"{start_marker}\n{cmd_line}\n{end_marker}"
+        block = f'{start_marker}\n[ -n "$ACSYNC_INTERNAL_GIT" ] && exit 0\n{cmd_line}\n{end_marker}'
 
         base = stripped.rstrip("\n")
         if not base.strip():
@@ -301,14 +382,14 @@ class HandoffEngine:
 
     def _project_summary_dict(self, proj: ProjectConfig, state: AppState) -> dict[str, Any]:
         ps = state.projects.get(proj.name)
-        ps_dict = ps.to_dict() if ps is not None else {
-            "lease_state": LeaseState.LOCAL_ACTIVE.value,
-            "last_push_at": "",
-            "last_push_commit": "",
-            "last_push_branch": "",
-            "last_pull_at": "",
-            "pending_worktrees": [],
-        }
+        if ps is not None:
+            ps_dict = ps.to_dict()
+            ps_dict.setdefault("last_push_note", str(getattr(ps, "last_push_note", "") or ""))
+            ps_dict.setdefault("last_push_worktree", str(getattr(ps, "last_push_worktree", "") or ""))
+        else:
+            ps_dict = ProjectRuntimeState().to_dict()
+            ps_dict.setdefault("last_push_note", "")
+            ps_dict.setdefault("last_push_worktree", "")
         return {
             **proj.to_dict(),
             **ps_dict,
@@ -759,7 +840,7 @@ class HandoffEngine:
         remote_name = f"{project.name}-latest.zip"
 
         with self.logger.timed_step("engine_push", message=f"Pushing project '{project.name}'"):
-            with tempfile.TemporaryDirectory(prefix="ach_push_") as tmp_dir_str:
+            with tempfile.TemporaryDirectory(prefix="acsync_push_") as tmp_dir_str:
                 zip_out = Path(tmp_dir_str) / remote_name
                 try:
                     built = build_capsule(
@@ -822,6 +903,8 @@ class HandoffEngine:
             fresh_ps.last_push_at = now
             fresh_ps.last_push_commit = built.base_commit
             fresh_ps.last_push_branch = built.source_branch
+            setattr(fresh_ps, "last_push_note", note)
+            setattr(fresh_ps, "last_push_worktree", str(built.worktree_path))
             st.token_health = TokenHealth(valid=True, checked_at=now, error="")
             return fresh_ps.lease_state.value
 
@@ -841,7 +924,12 @@ class HandoffEngine:
             "lease_state": final_lease,
         }
 
-    def _current_local_commit_for_project(self, project: ProjectConfig, last_branch: str) -> str:
+    def _current_local_commit_for_project(
+        self,
+        project: ProjectConfig,
+        last_branch: str,
+        last_worktree: str = "",
+    ) -> str:
         proj_dir = Path(project.path)
         if not proj_dir.is_dir() or not is_git_repo(proj_dir):
             return ""
@@ -852,6 +940,13 @@ class HandoffEngine:
             )
             if proc.returncode == 0:
                 return (proc.stdout or "").strip()
+        clean_last_wt = (last_worktree or "").strip()
+        if clean_last_wt:
+            try:
+                wt_last = resolve_target_worktree(proj_dir, explicit_worktree=clean_last_wt)
+                return wt_last.head_commit
+            except CapsuleError:
+                pass
         try:
             wt = resolve_target_worktree(proj_dir, default_worktree=project.default_worktree)
             return wt.head_commit
@@ -918,6 +1013,9 @@ class HandoffEngine:
             candidates = select_pending_return_files(remote_files, project.name)
             state = load_state(self.state_path)
             ps = state.get_or_create_project(project.name)
+            pending_wt_file_ids = {
+                w.bundle_file_id for w in ps.pending_worktrees if w.bundle_file_id
+            }
 
             if dry_run:
                 pending_for_proj = [
@@ -928,7 +1026,7 @@ class HandoffEngine:
                         "modified_time": rf.modified_time,
                     }
                     for rf in candidates
-                    if not is_bundle_applied(state, file_id=rf.id)
+                    if not is_bundle_applied(state, file_id=rf.id) and rf.id not in pending_wt_file_ids
                 ]
                 dry_pending.extend(pending_for_proj)
                 project_results[project.name] = {
@@ -939,7 +1037,8 @@ class HandoffEngine:
                 continue
 
             has_unapplied_candidates = any(
-                not is_bundle_applied(state, file_id=rf.id) for rf in candidates
+                not is_bundle_applied(state, file_id=rf.id) and rf.id not in pending_wt_file_ids
+                for rf in candidates
             )
 
             # Check for local HEAD divergence only when cloud work exists (pending worktrees or unapplied returns)
@@ -948,7 +1047,11 @@ class HandoffEngine:
                 and ps.lease_state in {LeaseState.CLOUD_IN_PROGRESS, LeaseState.PENDING_REVIEW}
                 and (ps.pending_worktrees or has_unapplied_candidates)
             ):
-                local_commit = self._current_local_commit_for_project(project, ps.last_push_branch)
+                local_commit = self._current_local_commit_for_project(
+                    project,
+                    ps.last_push_branch,
+                    str(getattr(ps, "last_push_worktree", "") or ""),
+                )
                 if local_commit and local_commit != ps.last_push_commit:
                     def _mark_diverged(st: AppState) -> None:
                         fresh_ps = st.get_or_create_project(project.name)
@@ -973,11 +1076,48 @@ class HandoffEngine:
                     )
                     continue
 
+                if rf.id and any(w.bundle_file_id == rf.id for w in ps.pending_worktrees):
+                    try:
+                        drive.move_to_applied(rf.id, project_folder_id, applied_folder_id)
+                        state, _ = self._update_state(
+                            lambda st, fid=rf.id: record_applied_bundle(st, file_id=fid)
+                        )
+                        ps = state.get_or_create_project(project.name)
+                    except DriveError as exc:
+                        if exc.code in {ErrorCode.AUTH_ERROR, ErrorCode.TOKEN_EXPIRED}:
+                            bad_health = TokenHealth(
+                                valid=False,
+                                checked_at=utc_now_iso(),
+                                error=redact_secrets(exc.message),
+                            )
+                            state, _ = self._update_state(lambda st: setattr(st, "token_health", bad_health))
+                            raise EngineError(exc.code, exc.message, details=exc.details) from exc
+                        if _is_drive_move_permission_error(exc):
+                            warnings.append(
+                                f"Could not move '{rf.name}' to applied/ on Drive "
+                                f"(HTTP 403 / permission denied; recorded in local dedup state): {exc.message}"
+                            )
+                            state, _ = self._update_state(
+                                lambda st, fid=rf.id: record_applied_bundle(st, file_id=fid)
+                            )
+                            ps = state.get_or_create_project(project.name)
+                        else:
+                            warnings.append(f"{rf.name}: {exc.message}")
+                    skipped_items.append(
+                        {
+                            "project": project.name,
+                            "file_id": rf.id,
+                            "name": rf.name,
+                            "reason": "pending_worktree_dedup",
+                        }
+                    )
+                    continue
+
                 item_err: EngineError | None = None
                 try:
-                    with tempfile.TemporaryDirectory(prefix="ach_pull_") as tmp_dir_str:
+                    with tempfile.TemporaryDirectory(prefix="acsync_pull_") as tmp_dir_str:
                         tmp_dir = Path(tmp_dir_str)
-                        zip_local = tmp_dir / rf.name
+                        zip_local = tmp_dir / "return_archive.zip"
                         staging_dir = tmp_dir / "stage"
 
                         drive.download_file(rf.id, zip_local)
@@ -985,7 +1125,15 @@ class HandoffEngine:
                         content_hash = sha256_file(zip_local)
 
                         if is_bundle_applied(state, content_hash=content_hash):
-                            drive.move_to_applied(rf.id, project_folder_id, applied_folder_id)
+                            try:
+                                drive.move_to_applied(rf.id, project_folder_id, applied_folder_id)
+                            except DriveError as move_exc:
+                                if not _is_drive_move_permission_error(move_exc):
+                                    raise
+                                warnings.append(
+                                    f"Could not move duplicate return archive '{rf.name}' to applied/ on Drive "
+                                    f"(HTTP 403 / permission denied; recorded in local dedup state): {move_exc.message}"
+                                )
                             state, _ = self._update_state(
                                 lambda st, fid=rf.id, ch=content_hash: record_applied_bundle(
                                     st, file_id=fid, content_hash=ch
@@ -1061,6 +1209,13 @@ class HandoffEngine:
                 ) -> None:
                     fresh_ps = st.get_or_create_project(project.name)
                     if chained and any(wt.id == pending_wt.id for wt in fresh_ps.pending_worktrees):
+                        for old_wt in fresh_ps.pending_worktrees:
+                            if (
+                                old_wt.id == pending_wt.id
+                                and old_wt.bundle_file_id
+                                and old_wt.bundle_file_id != pending_wt.bundle_file_id
+                            ):
+                                record_applied_bundle(st, file_id=old_wt.bundle_file_id)
                         fresh_ps.pending_worktrees = [
                             pending_wt if wt.id == pending_wt.id else wt
                             for wt in fresh_ps.pending_worktrees
@@ -1077,25 +1232,41 @@ class HandoffEngine:
                         record_applied_bundle(st, file_id=rf.id, content_hash=content_hash)
                         st.token_health = TokenHealth(valid=True, checked_at=now_ts, error="")
 
+                archived_to_applied = True
                 try:
                     drive.move_to_applied(rf.id, project_folder_id, applied_folder_id)
                 except DriveError as exc:
-                    if exc.code in {ErrorCode.AUTH_ERROR, ErrorCode.TOKEN_EXPIRED}:
-                        bad_health = TokenHealth(
-                            valid=False,
-                            checked_at=utc_now_iso(),
-                            error=redact_secrets(exc.message),
+                    if _is_drive_move_permission_error(exc):
+                        archived_to_applied = False
+                        warn_msg = (
+                            f"Could not move '{rf.name}' to applied/ on Drive "
+                            f"(HTTP 403 / permission denied; recorded in local dedup state): {exc.message}"
                         )
-                        state, _ = self._update_state(lambda st: setattr(st, "token_health", bad_health))
-                    err_wrapped = EngineError(exc.code, exc.message, details=exc.details)
-                    if continue_on_item_error:
-                        item_errors.append(err_wrapped)
-                        warnings.append(f"{rf.name}: {err_wrapped.message}")
+                        warnings.append(warn_msg)
+                        self.logger.log(
+                            "pull_archive_permission_warn",
+                            status="warn",
+                            level="WARN",
+                            message=warn_msg,
+                            extra={"project": project.name, "file_id": rf.id, "name": rf.name},
+                        )
+                    else:
+                        if exc.code in {ErrorCode.AUTH_ERROR, ErrorCode.TOKEN_EXPIRED}:
+                            bad_health = TokenHealth(
+                                valid=False,
+                                checked_at=utc_now_iso(),
+                                error=redact_secrets(exc.message),
+                            )
+                            state, _ = self._update_state(lambda st: setattr(st, "token_health", bad_health))
+                        err_wrapped = EngineError(exc.code, exc.message, details=exc.details)
+                        if continue_on_item_error:
+                            item_errors.append(err_wrapped)
+                            warnings.append(f"{rf.name}: {err_wrapped.message}")
+                            state, _ = self._update_state(lambda st: _record_landed_worktree(st, mark_applied=False))
+                            ps = state.get_or_create_project(project.name)
+                            continue
                         state, _ = self._update_state(lambda st: _record_landed_worktree(st, mark_applied=False))
-                        ps = state.get_or_create_project(project.name)
-                        continue
-                    state, _ = self._update_state(lambda st: _record_landed_worktree(st, mark_applied=False))
-                    raise err_wrapped from exc
+                        raise err_wrapped from exc
 
                 state, _ = self._update_state(lambda st: _record_landed_worktree(st, mark_applied=True))
                 ps = state.get_or_create_project(project.name)
@@ -1123,14 +1294,18 @@ class HandoffEngine:
                         "file_id": rf.id,
                         "name": rf.name,
                         "chained": chained,
-                        "archived_to_applied": True,
+                        "archived_to_applied": archived_to_applied,
                         "worktree": pending_wt.to_dict(),
                     }
                 )
 
             # Recover cleanly if project is in DIVERGED with no pending worktrees
             if ps.lease_state == LeaseState.DIVERGED and not ps.pending_worktrees:
-                local_commit = self._current_local_commit_for_project(project, ps.last_push_branch)
+                local_commit = self._current_local_commit_for_project(
+                    project,
+                    ps.last_push_branch,
+                    str(getattr(ps, "last_push_worktree", "") or ""),
+                )
 
                 def _recover_empty_diverged(st: AppState) -> None:
                     fresh_ps = st.get_or_create_project(project.name)
@@ -1245,17 +1420,7 @@ class HandoffEngine:
                     details={"branch": wt_branch},
                 )
 
-            ref_proc = _run_git_text(
-                ["-C", str(repo_root), "show-ref", "--verify", "--end-of-options", f"refs/heads/{chosen_target}"]
-            )
-            if ref_proc.returncode != 0:
-                raise EngineError(
-                    ErrorCode.GIT_ERROR,
-                    f"Target branch '{chosen_target}' not found",
-                    details={"reason": "branch_not_found", "branch": chosen_target},
-                )
-
-            # Locate worktree with target_branch checked out, or checkout on clean main worktree
+            # Locate worktree with target_branch checked out, or main worktree
             target_wt_path: Path | None = None
             main_wt_path: Path | None = None
             for w in worktrees:
@@ -1267,68 +1432,140 @@ class HandoffEngine:
                     target_wt_path = w.path
                     break
 
-            if target_wt_path is None:
-                target_wt_path = main_wt_path or repo_root
-                st_proc = _run_git_text(["-C", str(target_wt_path), "status", "--porcelain"])
-                if (st_proc.stdout or "").strip():
-                    raise EngineError(
-                        ErrorCode.GIT_ERROR,
-                        f"Target worktree '{target_wt_path}' has uncommitted changes; commit or stash before merging",
-                        details={"reason": "dirty_worktree", "worktree": str(target_wt_path)},
-                    )
-                co_proc = _run_git_text(
-                    ["-C", str(target_wt_path), "checkout", "--end-of-options", chosen_target]
+            ref_proc = _run_git_text(
+                ["-C", str(repo_root), "show-ref", "--verify", "--end-of-options", f"refs/heads/{chosen_target}"]
+            )
+            unborn_fast_forwarded = False
+            if ref_proc.returncode != 0:
+                candidate_wt = target_wt_path or main_wt_path or repo_root
+                sym_proc = _run_git_text(
+                    ["-C", str(candidate_wt), "symbolic-ref", "--quiet", "--short", "HEAD"]
                 )
-                if co_proc.returncode != 0:
-                    err = (co_proc.stderr or co_proc.stdout or "").strip()
-                    raise EngineError(
-                        ErrorCode.GIT_ERROR,
-                        f"Failed to checkout target branch '{chosen_target}': {err}",
-                        details={"branch": chosen_target},
+                head_chk = _run_git_text(
+                    ["-C", str(candidate_wt), "rev-parse", "--verify", "HEAD"]
+                )
+                if (
+                    sym_proc.returncode == 0
+                    and (sym_proc.stdout or "").strip() == chosen_target
+                    and head_chk.returncode != 0
+                ):
+                    st_proc = _run_git_text(["-C", str(candidate_wt), "status", "--porcelain"])
+                    if (st_proc.stdout or "").strip():
+                        raise EngineError(
+                            ErrorCode.GIT_ERROR,
+                            f"Target worktree '{candidate_wt}' has uncommitted changes; commit or stash before merging",
+                            details={"reason": "dirty_worktree", "worktree": str(candidate_wt)},
+                        )
+                    co_unborn = _run_git_text(
+                        [
+                            "-C",
+                            str(candidate_wt),
+                            *_git_safe_config_args(),
+                            "checkout",
+                            "-B",
+                            chosen_target,
+                            wt_branch,
+                        ],
+                        env=_git_identity_env(candidate_wt),
                     )
-            else:
-                st_proc = _run_git_text(["-C", str(target_wt_path), "status", "--porcelain"])
-                if (st_proc.stdout or "").strip():
+                    if co_unborn.returncode != 0:
+                        err = (co_unborn.stderr or co_unborn.stdout or "").strip()
+                        raise EngineError(
+                            ErrorCode.GIT_ERROR,
+                            f"Failed to initialize unborn branch '{chosen_target}' from '{wt_branch}': {err}",
+                            details={"branch": chosen_target, "source_branch": wt_branch},
+                        )
+                    target_wt_path = candidate_wt
+                    unborn_fast_forwarded = True
+                else:
                     raise EngineError(
                         ErrorCode.GIT_ERROR,
-                        f"Target worktree '{target_wt_path}' has uncommitted changes; commit or stash before merging",
-                        details={"reason": "dirty_worktree", "worktree": str(target_wt_path)},
+                        f"Target branch '{chosen_target}' not found",
+                        details={"reason": "branch_not_found", "branch": chosen_target},
                     )
 
-            merge_proc = _run_git_text(
-                ["-C", str(target_wt_path), "merge", "--no-edit", "--end-of-options", wt_branch]
-            )
-            if merge_proc.returncode != 0:
-                conf_proc = _run_git_text(
-                    ["-C", str(target_wt_path), "diff", "--name-only", "--diff-filter=U"]
-                )
-                conflicts = [
-                    ln.strip() for ln in (conf_proc.stdout or "").splitlines() if ln.strip()
-                ]
-                _run_git_text(["-C", str(target_wt_path), "merge", "--abort"])
-                if conflicts:
-                    raise EngineError(
-                        ErrorCode.MERGE_CONFLICT,
-                        f"Merge conflict merging '{wt_branch}' into '{chosen_target}'",
-                        details={
-                            "conflicts": conflicts,
-                            "branch": wt_branch,
-                            "target_branch": chosen_target,
-                            "worktree": wt.path,
-                        },
+            if not unborn_fast_forwarded:
+                if target_wt_path is None:
+                    target_wt_path = main_wt_path or repo_root
+                    st_proc = _run_git_text(["-C", str(target_wt_path), "status", "--porcelain"])
+                    if (st_proc.stdout or "").strip():
+                        raise EngineError(
+                            ErrorCode.GIT_ERROR,
+                            f"Target worktree '{target_wt_path}' has uncommitted changes; commit or stash before merging",
+                            details={"reason": "dirty_worktree", "worktree": str(target_wt_path)},
+                        )
+                    co_proc = _run_git_text(
+                        [
+                            "-C",
+                            str(target_wt_path),
+                            *_git_safe_config_args(),
+                            "checkout",
+                            "--end-of-options",
+                            chosen_target,
+                        ],
+                        env=_git_identity_env(target_wt_path),
                     )
-                err = (merge_proc.stderr or merge_proc.stdout or "").strip()
-                raise EngineError(
-                    ErrorCode.GIT_ERROR,
-                    f"git merge failed for '{wt_branch}': {err}",
-                    details={"branch": wt_branch, "target_branch": chosen_target},
+                    if co_proc.returncode != 0:
+                        err = (co_proc.stderr or co_proc.stdout or "").strip()
+                        raise EngineError(
+                            ErrorCode.GIT_ERROR,
+                            f"Failed to checkout target branch '{chosen_target}': {err}",
+                            details={"branch": chosen_target},
+                        )
+                else:
+                    st_proc = _run_git_text(["-C", str(target_wt_path), "status", "--porcelain"])
+                    if (st_proc.stdout or "").strip():
+                        raise EngineError(
+                            ErrorCode.GIT_ERROR,
+                            f"Target worktree '{target_wt_path}' has uncommitted changes; commit or stash before merging",
+                            details={"reason": "dirty_worktree", "worktree": str(target_wt_path)},
+                        )
+
+                merge_proc = _run_git_text(
+                    [
+                        "-C",
+                        str(target_wt_path),
+                        *_git_safe_config_args(),
+                        "merge",
+                        "--no-edit",
+                        "--end-of-options",
+                        wt_branch,
+                    ],
+                    env=_git_identity_env(target_wt_path),
                 )
+                if merge_proc.returncode != 0:
+                    conf_proc = _run_git_text(
+                        ["-C", str(target_wt_path), "diff", "--name-only", "--diff-filter=U"]
+                    )
+                    conflicts = [
+                        ln.strip() for ln in (conf_proc.stdout or "").splitlines() if ln.strip()
+                    ]
+                    _run_git_text(["-C", str(target_wt_path), "merge", "--abort"])
+                    if conflicts:
+                        raise EngineError(
+                            ErrorCode.MERGE_CONFLICT,
+                            f"Merge conflict merging '{wt_branch}' into '{chosen_target}'",
+                            details={
+                                "conflicts": conflicts,
+                                "branch": wt_branch,
+                                "target_branch": chosen_target,
+                                "worktree": wt.path,
+                            },
+                        )
+                    err = (merge_proc.stderr or merge_proc.stdout or "").strip()
+                    raise EngineError(
+                        ErrorCode.GIT_ERROR,
+                        f"git merge failed for '{wt_branch}': {err}",
+                        details={"branch": wt_branch, "target_branch": chosen_target},
+                    )
 
             rev_proc = _run_git_text(["-C", str(target_wt_path), "rev-parse", "HEAD"])
             merged_commit = (rev_proc.stdout or "").strip()
 
             def _resolve_merged_git(st: AppState) -> str:
                 fresh_ps = st.get_or_create_project(project.name)
+                if wt.bundle_file_id:
+                    record_applied_bundle(st, file_id=wt.bundle_file_id)
                 fresh_ps.pending_worktrees = [item for item in fresh_ps.pending_worktrees if item.id != wt.id]
                 try:
                     apply_lease_event(fresh_ps, "worktree_resolved")
@@ -1391,6 +1628,8 @@ class HandoffEngine:
 
             def _resolve_merged_snap(st: AppState) -> str:
                 fresh_ps = st.get_or_create_project(project.name)
+                if wt.bundle_file_id:
+                    record_applied_bundle(st, file_id=wt.bundle_file_id)
                 fresh_ps.pending_worktrees = [item for item in fresh_ps.pending_worktrees if item.id != wt.id]
                 try:
                     apply_lease_event(fresh_ps, "worktree_resolved")
@@ -1525,6 +1764,8 @@ class HandoffEngine:
         if wt is not None:
             def _resolve_cleanup(st: AppState) -> str:
                 fresh_ps = st.get_or_create_project(project.name)
+                if wt.bundle_file_id:
+                    record_applied_bundle(st, file_id=wt.bundle_file_id)
                 fresh_ps.pending_worktrees = [item for item in fresh_ps.pending_worktrees if item.id != wt.id]
                 try:
                     apply_lease_event(fresh_ps, "worktree_resolved")

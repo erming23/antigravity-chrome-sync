@@ -62,6 +62,8 @@ _PEM_HEADER_RE = re.compile(
 )
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}")
 _GOOGLE_OAUTH_RE = re.compile(r"\bya29\.[0-9A-Za-z\-_.]{14,}[0-9A-Za-z\-_]")
+_GOOGLE_CLIENT_SECRET_RE = re.compile(r"GOCSPX-[0-9A-Za-z\-_]{16,}")
+_GOOGLE_REFRESH_TOKEN_RE = re.compile(r"\b1//[0-9A-Za-z\-_]{20,}")
 _SK_TOKEN_RE = re.compile(
     r"\bsk-(?:proj-|ant-api\d+-)?(?=[0-9A-Za-z\-_]*\d)[0-9A-Za-z\-_]{16,}\b"
 )
@@ -69,9 +71,13 @@ _GITHUB_TOKEN_RE = re.compile(
     r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b|\bgithub_pat_[0-9A-Za-z_]{20,}\b"
 )
 _AWS_ACCESS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_PROXY_CRED_URL_RE = re.compile(r"((?:https?|socks5h?)://[^/\s:@'\"]+:)([^@\s/'\"]+)(@)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*")
 _JSON_SECRET_FIELD_RE = re.compile(
-    r'(?i)("(?:refresh_token|access_token|client_secret|api_key|password|token)"\s*:\s*")([^"]+)(")'
+    r'(?i)(["\'](?:refresh_token|access_token|client_secret|api_key|password|token)["\']\s*:\s*")([^"]+)(")'
+)
+_SINGLE_QUOTE_SECRET_FIELD_RE = re.compile(
+    r"(?i)([\"'](?:refresh_token|access_token|client_secret|api_key|password|token)[\"']\s*:\s*')([^']+)(')"
 )
 _KV_SECRET_FIELD_RE = re.compile(
     r"(?i)\b(refresh_token|access_token|client_secret|api_key|password|token)\s*=\s*([^\s&]+)"
@@ -93,11 +99,15 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     result = _PEM_HEADER_RE.sub("***REDACTED_PRIVATE_KEY***", result)
     result = _GOOGLE_API_KEY_RE.sub("AIza***REDACTED***", result)
     result = _GOOGLE_OAUTH_RE.sub("ya29.***REDACTED***", result)
+    result = _GOOGLE_CLIENT_SECRET_RE.sub("GOCSPX-***REDACTED***", result)
+    result = _GOOGLE_REFRESH_TOKEN_RE.sub("1//***REDACTED***", result)
     result = _SK_TOKEN_RE.sub("sk-***REDACTED***", result)
     result = _GITHUB_TOKEN_RE.sub("***REDACTED_GH_TOKEN***", result)
     result = _AWS_ACCESS_KEY_RE.sub("AKIA***REDACTED***", result)
+    result = _PROXY_CRED_URL_RE.sub(r"\1***REDACTED***\3", result)
     result = _BEARER_RE.sub(r"\1***REDACTED***", result)
     result = _JSON_SECRET_FIELD_RE.sub(r"\1***REDACTED***\3", result)
+    result = _SINGLE_QUOTE_SECRET_FIELD_RE.sub(r"\1***REDACTED***\3", result)
     result = _KV_SECRET_FIELD_RE.sub(r"\1=***REDACTED***", result)
     return result
 
@@ -547,6 +557,8 @@ class ProjectRuntimeState:
     last_push_branch: str = ""
     last_pull_at: str = ""
     pending_worktrees: list[PendingWorktree] = field(default_factory=list)
+    last_push_note: str = ""
+    last_push_worktree: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -554,6 +566,8 @@ class ProjectRuntimeState:
             "last_push_at": self.last_push_at,
             "last_push_commit": self.last_push_commit,
             "last_push_branch": self.last_push_branch,
+            "last_push_note": self.last_push_note,
+            "last_push_worktree": self.last_push_worktree,
             "last_pull_at": self.last_pull_at,
             "pending_worktrees": [wt.to_dict() for wt in self.pending_worktrees],
         }
@@ -580,6 +594,8 @@ class ProjectRuntimeState:
             last_push_at=str(data.get("last_push_at", "") or ""),
             last_push_commit=str(data.get("last_push_commit", "") or ""),
             last_push_branch=str(data.get("last_push_branch", "") or ""),
+            last_push_note=str(data.get("last_push_note", "") or ""),
+            last_push_worktree=str(data.get("last_push_worktree", "") or ""),
             last_pull_at=str(data.get("last_pull_at", "") or ""),
             pending_worktrees=pending_worktrees,
         )
@@ -669,6 +685,8 @@ class DaemonStatus:
     last_heartbeat_at: str = ""
     last_poll_at: str = ""
     last_error: str = ""
+    poll_interval_sec: int = 0
+    create_time_ns: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -677,22 +695,22 @@ class DaemonStatus:
             "last_heartbeat_at": self.last_heartbeat_at,
             "last_poll_at": self.last_poll_at,
             "last_error": self.last_error,
+            "poll_interval_sec": self.poll_interval_sec,
+            "create_time_ns": self.create_time_ns,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> DaemonStatus:
         if not isinstance(data, Mapping):
             return cls()
-        try:
-            pid = int(data.get("pid", 0) or 0)
-        except (TypeError, ValueError):
-            pid = 0
         return cls(
-            pid=pid,
+            pid=_parse_int(data.get("pid"), 0),
             started_at=str(data.get("started_at", "") or ""),
             last_heartbeat_at=str(data.get("last_heartbeat_at", "") or ""),
             last_poll_at=str(data.get("last_poll_at", "") or ""),
             last_error=str(data.get("last_error", "") or ""),
+            poll_interval_sec=_parse_int(data.get("poll_interval_sec"), 0),
+            create_time_ns=_parse_int(data.get("create_time_ns"), 0),
         )
 
 

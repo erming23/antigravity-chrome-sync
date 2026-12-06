@@ -1,6 +1,6 @@
-"""Hermetic Windows E2E test harness components."""
+"""Hermetic cross-platform E2E test harness components."""
 
-from .cli_runner import CliRunResult, DEFAULT_CLI_MAX_BYTES, DEFAULT_CLI_TIMEOUT_MS, MAX_CLI_TIMEOUT_MS, resolve_handoffctl_path, run_cli
+from .cli_runner import CliRunResult, DEFAULT_CLI_MAX_BYTES, DEFAULT_CLI_TIMEOUT_MS, MAX_CLI_TIMEOUT_MS, resolve_acsync_path, resolve_handoffctl_path, run_cli
 from .fake_drive import FakeDriveServer, FakeDriveState, generate_ephemeral_certs
 from .fake_orca import FakeOrcaState
 from .repo_factory import (

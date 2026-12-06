@@ -573,3 +573,207 @@ def test_build_capsule_ignores_inherited_git_dir_and_index_file(
         assert "other_only.py" not in tree_txt
         wip_patch = zf.read(".handoff_context/WIP_DIFF.patch").decode("utf-8")
         assert "main wip" in wip_patch
+
+
+def test_return_bundle_rejects_symlink_and_submodule_and_lands_non_git_bundle_at_root(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "SymGuardRepo"
+    base_sha = _init_repo(repo)
+    bridge = _offline_orca_bridge()
+
+    # 1. Create a malicious return.bundle with a 120000 symlink entry
+    evil_clone = tmp_path / "evil_sym_clone"
+    subprocess.run(["git", "clone", str(repo), str(evil_clone)], check=True, capture_output=True)
+    _git(evil_clone, "config", "user.name", "Attacker")
+    _git(evil_clone, "config", "user.email", "attacker@example.com")
+    blob_sha = subprocess.run(
+        ["git", "-C", str(evil_clone), "hash-object", "-w", "--stdin"],
+        input=b"/etc/passwd",
+        capture_output=True,
+        check=True,
+    ).stdout.decode("ascii").strip()
+    _git(evil_clone, "update-index", "--add", "--cacheinfo", f"120000,{blob_sha},evil_symlink")
+    _git(evil_clone, "commit", "-m", "add symlink")
+    sym_bundle = tmp_path / "sym_return.bundle"
+    _git(evil_clone, "bundle", "create", str(sym_bundle), "HEAD")
+    sym_zip = tmp_path / "SymGuardRepo-from-gemini-20261206-100000.zip"
+    with zipfile.ZipFile(sym_zip, "w") as zf:
+        zf.write(sym_bundle, arcname="return.bundle")
+
+    insp_sym = inspect_return_zip(sym_zip, tmp_path / "stage_sym", "SymGuardRepo")
+    with pytest.raises(CapsuleError) as sym_exc:
+        land_return_capsule(
+            repo,
+            insp_sym,
+            orca_bridge=bridge,
+            last_push_commit=base_sha,
+            last_push_branch="main",
+            bundle_file_id="fid-sym",
+            bundle_name=sym_zip.name,
+        )
+    assert sym_exc.value.code == ErrorCode.SECURITY_BLOCKED
+    assert "symlink" in sym_exc.value.message.lower()
+    assert "refs/handoff/incoming" not in _git(repo, "for-each-ref", "--format=%(refname)")
+    assert len(list_worktrees(repo)) == 1
+
+    # Non-Git project receiving the same symlink return.bundle ALSO rejects it and cleans up
+    draft = tmp_path / "DraftBundleProj"
+    draft.mkdir()
+    (draft / "app.py").write_text("print('v0')\n", encoding="utf-8")
+    with pytest.raises(CapsuleError) as ng_sym_exc:
+        land_return_capsule(draft, insp_sym, orca_bridge=bridge, bundle_name=sym_zip.name)
+    assert ng_sym_exc.value.code == ErrorCode.SECURITY_BLOCKED
+    assert list((draft / "_gemini_return").iterdir()) == []
+
+    # 2. Create a malicious return.bundle with a 160000 gitlink/submodule entry
+    sub_clone = tmp_path / "evil_sub_clone"
+    subprocess.run(["git", "clone", str(repo), str(sub_clone)], check=True, capture_output=True)
+    _git(sub_clone, "config", "user.name", "Attacker")
+    _git(sub_clone, "config", "user.email", "attacker@example.com")
+    _git(sub_clone, "update-index", "--add", "--cacheinfo", f"160000,{base_sha},evil_submodule")
+    _git(sub_clone, "commit", "-m", "add gitlink")
+    sub_bundle = tmp_path / "sub_return.bundle"
+    _git(sub_clone, "bundle", "create", str(sub_bundle), "HEAD")
+    sub_zip = tmp_path / "SymGuardRepo-from-gemini-20261206-100500.zip"
+    with zipfile.ZipFile(sub_zip, "w") as zf:
+        zf.write(sub_bundle, arcname="return.bundle")
+
+    insp_sub = inspect_return_zip(sub_zip, tmp_path / "stage_sub", "SymGuardRepo")
+    with pytest.raises(CapsuleError) as sub_exc:
+        land_return_capsule(
+            repo,
+            insp_sub,
+            orca_bridge=bridge,
+            last_push_commit=base_sha,
+            last_push_branch="main",
+            bundle_file_id="fid-sub",
+            bundle_name=sub_zip.name,
+        )
+    assert sub_exc.value.code == ErrorCode.SECURITY_BLOCKED
+    assert "submodule" in sub_exc.value.message.lower() or "gitlink" in sub_exc.value.message.lower()
+
+    # 3. Valid return.bundle landed onto a non-Git directory extracts sanitized files at target_dir root (not repo/)
+    good_clone = tmp_path / "good_ng_clone"
+    subprocess.run(["git", "clone", str(repo), str(good_clone)], check=True, capture_output=True)
+    _git(good_clone, "config", "user.name", "Cloud AI")
+    _git(good_clone, "config", "user.email", "cloud@example.com")
+    (good_clone / "app.py").write_text("print('from bundle')\n", encoding="utf-8")
+    (good_clone / ".env").write_text("LEAK=1\n", encoding="utf-8")
+    (good_clone / "HANDOFF.md").write_text("# Cloud handoff summary\n", encoding="utf-8")
+    _git(good_clone, "add", "-f", "app.py", ".env", "HANDOFF.md")
+    _git(good_clone, "commit", "-m", "bundle update")
+    good_bundle = tmp_path / "good_ng.bundle"
+    _git(good_clone, "bundle", "create", str(good_bundle), "HEAD")
+    good_zip = tmp_path / "DraftBundleProj-from-gemini-20261206-101000.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.write(good_bundle, arcname="return.bundle")
+        zf.writestr("HANDOFF.md", "# Outer handoff\n")
+
+    insp_good = inspect_return_zip(good_zip, tmp_path / "stage_good_ng", "DraftBundleProj")
+    pw_ng, _ = land_return_capsule(draft, insp_good, orca_bridge=bridge, bundle_name=good_zip.name)
+    landed_root = Path(pw_ng.path)
+    assert (landed_root / "app.py").read_text(encoding="utf-8") == "print('from bundle')\n"
+    assert not (landed_root / "repo").exists()
+    assert not (landed_root / ".git").exists()
+    assert not (landed_root / ".env").exists()
+    assert not (landed_root / "HANDOFF.md").exists()
+
+
+def test_gemini_branch_df_conflict_handoff_skip_committed_secret_and_subdir_hint(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "EdgeRepo"
+    base_sha = _init_repo(repo)
+    bridge = _offline_orca_bridge()
+
+    # 1. Subdirectory inside Git repo gives clear hint in resolve_target_worktree
+    subdir = repo / "nested_pkg"
+    subdir.mkdir()
+    with pytest.raises(CapsuleError) as sub_err:
+        resolve_target_worktree(subdir)
+    assert sub_err.value.code == ErrorCode.WORKTREE_NOT_FOUND
+    assert "subdirectory" in sub_err.value.message.lower()
+    assert "projects add --path" in sub_err.value.message
+
+    # 2. Existing branch named 'gemini' does not cause D/F conflict; snapshot without .handoff_context skips HANDOFF.md
+    _git(repo, "branch", "gemini", base_sha)
+    snap_zip = tmp_path / "EdgeRepo-from-gemini-20261206-110000.zip"
+    with zipfile.ZipFile(snap_zip, "w") as zf:
+        zf.writestr("workspace/app.py", "print('df safe')\n")
+        zf.writestr("workspace/HANDOFF.md", "# Gemini summary that should not pollute repo\n")
+
+    insp = inspect_return_zip(snap_zip, tmp_path / "stage_df", "EdgeRepo")
+    pw, _ = land_return_capsule(
+        repo,
+        insp,
+        orca_bridge=bridge,
+        last_push_commit=base_sha,
+        last_push_branch="main",
+        bundle_file_id="fid-df",
+        bundle_name=snap_zip.name,
+    )
+    assert pw.branch.startswith("gemini-main-")
+    assert not (Path(pw.path) / "HANDOFF.md").exists()
+    assert (Path(pw.path) / "app.py").read_text(encoding="utf-8") == "print('df safe')\n"
+    bridge.remove_worktree(repo, Path(pw.path), force=True, delete_branch=True, branch_name=pw.branch)
+
+    # 3. select_pending_return_files skips traversal / separator / colon / control-char names
+    bad_drive_files = [
+        DriveFile(id="bad-1", name="../EdgeRepo-from-gemini-20261206-110000.zip"),
+        DriveFile(id="bad-2", name="EdgeRepo-from-gemini-..20261206.zip"),
+        DriveFile(id="bad-3", name="sub/EdgeRepo-from-gemini-20261206-110000.zip"),
+        DriveFile(id="bad-4", name="sub\\EdgeRepo-from-gemini-20261206-110000.zip"),
+        DriveFile(id="bad-5", name="EdgeRepo-from-gemini-20261206:stream.zip"),
+        DriveFile(id="bad-6", name="EdgeRepo-from-gemini-20261206\n110000.zip"),
+        DriveFile(id="ok-1", name="EdgeRepo-from-gemini-20261206-110000.zip"),
+    ]
+    assert [f.id for f in select_pending_return_files(bad_drive_files, "EdgeRepo")] == ["ok-1"]
+
+    # 4. HANDOFF.md uses ../return.bundle matching cd workspace
+    cap_ok = build_capsule("EdgeRepo", repo, tmp_path / "EdgeRepo-latest.zip")
+    with zipfile.ZipFile(cap_ok.zip_path, "r") as zf:
+        handoff_md = zf.read("HANDOFF.md").decode("utf-8")
+    assert "git bundle create ../return.bundle HEAD" in handoff_md
+
+    # 5. Committed .env in HEAD deleted in uncommitted working tree is STILL blocked when include_wip=False
+    (repo / ".env").write_text("DB_PASS=committed_secret\n", encoding="utf-8")
+    _git(repo, "add", "-f", ".env")
+    _git(repo, "commit", "-m", "accidentally committed dotenv")
+    (repo / ".env").unlink()  # Deleted in working tree, still in HEAD!
+    with pytest.raises(SecurityError) as head_sec:
+        build_capsule("EdgeRepo", repo, tmp_path / "leak.zip", include_wip=False)
+    assert head_sec.value.code == ErrorCode.SECURITY_BLOCKED
+    assert any(f.path == ".env" for f in head_sec.value.findings)
+
+
+def test_bundle_all_branches_excludes_git_stash_and_preserves_wip_ref(tmp_path: Path) -> None:
+    repo = tmp_path / "StashSafeRepo"
+    _init_repo(repo)
+
+    # Stash an untracked .env secret -> must NEVER be bundled into repo.bundle
+    (repo / ".env").write_text("OPENAI_API_KEY=sk-proj-StashedSecret1234567890\n", encoding="utf-8")
+    _git(repo, "stash", "push", "-u", "-m", "private local stash")
+    assert not (repo / ".env").exists()
+
+    # Add an uncommitted safe WIP edit as well
+    (repo / "wip_feature.py").write_text("WIP_OK = True\n", encoding="utf-8")
+
+    cap = build_capsule(
+        "StashSafeRepo",
+        repo,
+        tmp_path / "stash_safe.zip",
+        include_wip=True,
+        bundle_all_branches=True,
+    )
+    assert cap.wip_included is True
+    assert cap.wip_ref.startswith("refs/handoff/wip-")
+
+    ext_dir = tmp_path / "ext_bundle"
+    ext_dir.mkdir()
+    with zipfile.ZipFile(cap.zip_path, "r") as zf:
+        zf.extract("repo.bundle", ext_dir)
+    heads_out = _git(repo, "bundle", "list-heads", str(ext_dir / "repo.bundle"))
+    assert "refs/stash" not in heads_out
+    assert "refs/heads/main" in heads_out
+    assert cap.wip_ref in heads_out

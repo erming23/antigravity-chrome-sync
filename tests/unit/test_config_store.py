@@ -10,18 +10,29 @@ from pathlib import Path
 
 import pytest
 
+import antigravity_chrome_sync.config_store as config_store_mod
 from antigravity_chrome_sync.config_store import (
     ConfigStoreError,
     apply_lease_event,
     atomic_write_json,
+    atomic_write_private_text,
+    collect_known_secrets,
+    daemon_lock,
     default_config,
+    detect_source_root,
     is_bundle_applied,
     load_config,
     load_daemon_status,
+    load_json_dict,
     load_state,
+    rclone_conf_lock,
     record_applied_bundle,
     resolve_config_path,
     resolve_data_dir,
+    resolve_default_rclone_conf,
+    resolve_default_rclone_exe,
+    resolve_repo_root,
+    resolve_user_app_dir,
     save_config,
     save_daemon_status,
     save_state,
@@ -45,6 +56,7 @@ from antigravity_chrome_sync.models import (
     StderrLogger,
     TokenHealth,
     WorktreeSummary,
+    redact_secrets,
 )
 
 
@@ -73,25 +85,39 @@ def test_load_config_defaults_and_backward_compatibility(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(_shutil, "which", lambda _name: None)
     repo = tmp_path / "repo"
-    missing_cfg = tmp_path / "missing" / "config.json"
-    cfg = load_config(missing_cfg, repo_root=repo)
-
     expected_exe_name = "rclone.exe" if os.name == "nt" else "rclone"
-    assert cfg.rclone_exe == str(repo.resolve() / "bin" / expected_exe_name)
+
+    # When config lives inside repo/.runtime/config.json, rclone_conf uses repo/.secrets/rclone.conf
+    # and missing bundled binary falls back cleanly to bare exe_name rather than non-existent bin/ path.
+    repo_missing_cfg = repo / ".runtime" / "config.json"
+    cfg = load_config(repo_missing_cfg, repo_root=repo)
+    assert cfg.rclone_exe == expected_exe_name
     assert cfg.rclone_conf == str(repo.resolve() / ".secrets" / "rclone.conf")
     assert cfg.remote_name == "gdrive_master"
     assert cfg.proxy_url == ""
     assert cfg.oauth_client == OAuthClientConfig()
 
+    # Custom data-dir config path resolves rclone_conf inside <custom_data_dir>/secrets/rclone.conf
+    custom_missing_cfg = tmp_path / "missing" / "config.json"
+    custom_cfg = load_config(custom_missing_cfg, repo_root=repo)
+    assert custom_cfg.rclone_exe == expected_exe_name
+    assert custom_cfg.rclone_conf == str((tmp_path / "missing").resolve() / "secrets" / "rclone.conf")
+
+    # When bundled bin/<exe> actually exists in repo, it takes precedence
+    bundled_bin = repo / "bin" / expected_exe_name
+    bundled_bin.parent.mkdir(parents=True, exist_ok=True)
+    bundled_bin.write_bytes(b"stub")
+
     # Partial legacy JSON with missing optional sections and unknown extra fields
-    partial_path = tmp_path / "partial.json"
+    partial_path = repo / ".runtime" / "partial.json"
+    partial_path.parent.mkdir(parents=True, exist_ok=True)
     partial_path.write_text(
         json.dumps({"remote_name": "custom_remote", "unknown_future_field": 123}),
         encoding="utf-8",
     )
     loaded_partial = load_config(partial_path, repo_root=repo)
     assert loaded_partial.remote_name == "custom_remote"
-    assert loaded_partial.rclone_exe == str(repo.resolve() / "bin" / expected_exe_name)
+    assert loaded_partial.rclone_exe == str(bundled_bin.resolve())
     assert loaded_partial.rclone_conf == str(repo.resolve() / ".secrets" / "rclone.conf")
     assert loaded_partial.daemon.poll_interval_sec == 30
     assert loaded_partial.oauth_client == OAuthClientConfig()
@@ -434,3 +460,255 @@ def test_mutate_state_concurrent_processes_preserve_all_updates(tmp_path: Path) 
         assert final_state.projects[f"p_{idx}"].last_push_commit == f"commit_{idx}"
         assert f"fid_{idx}" in final_state.applied_file_ids
         assert f"hash_{idx}" in final_state.applied_hashes
+
+
+def test_mutate_state_high_contention_same_project_8_processes(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    state_path = tmp_path / "rt" / "contended_state.json"
+    src_dir = Path(__file__).resolve().parents[2] / "src"
+
+    worker_script = "\n".join(
+        [
+            "import sys",
+            "from pathlib import Path",
+            "from antigravity_chrome_sync.config_store import mutate_state, record_applied_bundle",
+            "sp = Path(sys.argv[1])",
+            "idx = int(sys.argv[2])",
+            "for step in range(4):",
+            "    def _mut(st, step=step):",
+            "        ps = st.get_or_create_project('shared')",
+            "        ps.last_push_note = f'w{idx}_s{step}'",
+            "        record_applied_bundle(st, file_id=f'fid_{idx}_{step}', content_hash=f'h_{idx}_{step}')",
+            "    mutate_state(sp, _mut)",
+        ]
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(src_dir)
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker_script, str(state_path), str(idx)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for idx in range(8)
+    ]
+
+    results = [proc.communicate(timeout=30) for proc in procs]
+    for idx, (proc, (out, err)) in enumerate(zip(procs, results)):
+        assert proc.returncode == 0, (
+            f"Worker {idx} failed (rcs={[p.returncode for p in procs]}): "
+            f"{out!r} {err.decode('utf-8', 'replace')}"
+        )
+
+    final_state = load_state(state_path)
+    assert len(final_state.applied_file_ids) == 32
+    assert len(final_state.applied_hashes) == 32
+
+
+def test_simulated_site_packages_wheel_layout_and_data_dir_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil as _shutil
+
+    # Simulate installed wheel: .../venv/Lib/site-packages/antigravity_chrome_sync/config_store.py
+    # where parent.parent.parent is .../venv/Lib (NOT a source checkout!)
+    fake_venv_lib = tmp_path / "venv" / "Lib"
+    fake_pkg_dir = fake_venv_lib / "site-packages" / "antigravity_chrome_sync"
+    fake_pkg_dir.mkdir(parents=True)
+
+    user_appdata = tmp_path / "appdata"
+    monkeypatch.setenv("APPDATA", str(user_appdata))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(user_appdata))
+    monkeypatch.delenv("ACSYNC_DATA_DIR", raising=False)
+    monkeypatch.delenv("HANDOFF_DATA_DIR", raising=False)
+    monkeypatch.setattr(_shutil, "which", lambda _name: None)
+    monkeypatch.setattr(config_store_mod, "_PACKAGE_PARENT_ROOT", fake_venv_lib.resolve())
+
+    expected_user_dir = resolve_user_app_dir()
+    expected_exe = "rclone.exe" if os.name == "nt" else "rclone"
+
+    assert detect_source_root() is None
+    caller_repo_root = resolve_repo_root()
+    assert caller_repo_root == fake_venv_lib.resolve()
+
+    # Both repo_root=None and repo_root=resolve_repo_root() must avoid polluting venv/Lib!
+    for rr in (None, caller_repo_root):
+        assert resolve_data_dir(None, repo_root=rr) == expected_user_dir
+        assert resolve_default_rclone_conf(repo_root=rr) == expected_user_dir / "secrets" / "rclone.conf"
+        assert (
+            resolve_default_rclone_conf(data_dir=expected_user_dir, repo_root=rr)
+            == expected_user_dir / "secrets" / "rclone.conf"
+        )
+        assert resolve_default_rclone_exe(rr) == expected_exe
+
+    # Custom --data-dir override in wheel mode AND in source checkout mode with .secrets/.runtime
+    custom_data_dir = tmp_path / "custom_data"
+    assert (
+        resolve_default_rclone_conf(data_dir=custom_data_dir, repo_root=caller_repo_root)
+        == custom_data_dir.resolve() / "secrets" / "rclone.conf"
+    )
+
+    fake_src_root = tmp_path / "src_checkout"
+    (fake_src_root / "pyproject.toml").parent.mkdir(parents=True, exist_ok=True)
+    (fake_src_root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (fake_src_root / "src" / "antigravity_chrome_sync").mkdir(parents=True)
+    (fake_src_root / ".secrets").mkdir()
+    (fake_src_root / ".runtime").mkdir()
+    monkeypatch.setattr(config_store_mod, "_PACKAGE_PARENT_ROOT", fake_src_root.resolve())
+
+    assert detect_source_root() == fake_src_root.resolve()
+    assert resolve_data_dir(None, repo_root=fake_src_root) == fake_src_root.resolve() / ".runtime"
+    assert (
+        resolve_default_rclone_conf(data_dir=fake_src_root / ".runtime", repo_root=fake_src_root)
+        == fake_src_root.resolve() / ".secrets" / "rclone.conf"
+    )
+    # Explicit --data-dir MUST override source checkout .secrets/rclone.conf!
+    assert (
+        resolve_default_rclone_conf(data_dir=custom_data_dir, repo_root=fake_src_root)
+        == custom_data_dir.resolve() / "secrets" / "rclone.conf"
+    )
+
+
+def test_atomic_write_private_text_and_locks_and_known_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_file = tmp_path / "secrets" / "rclone.conf"
+    atomic_write_private_text(secret_file, "[gdrive_master]\r\ntype = drive\r\n")
+    raw_bytes = secret_file.read_bytes()
+    assert b"\r\n" not in raw_bytes
+    assert raw_bytes == b"[gdrive_master]\ntype = drive\n"
+    assert list(secret_file.parent.glob("*.tmp-*")) == []
+
+    # Re-entrant rclone_conf_lock and daemon_lock
+    with rclone_conf_lock(secret_file):
+        with rclone_conf_lock(secret_file):
+            assert (secret_file.parent / ".rclone.conf.lock").exists()
+
+    daemon_file = tmp_path / "rt" / "daemon.json"
+    with daemon_lock(daemon_file):
+        with daemon_lock(daemon_file):
+            assert (daemon_file.parent / ".daemon.json.lock").exists()
+
+    # Transient PermissionError retry in load_json_dict
+    flaky_json = tmp_path / "flaky.json"
+    flaky_json.write_text('{"ok": 1}', encoding="utf-8")
+    real_read_text = Path.read_text
+    calls = {"n": 0}
+
+    def flaky_read_text(self: Path, *args, **kwargs) -> str:
+        if self == flaky_json:
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                raise PermissionError("Simulated concurrent daemon replace")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    assert load_json_dict(flaky_json) == {"ok": 1}
+    assert calls["n"] == 4
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+
+    # collect_known_secrets reads config.json and rclone.conf safely and tolerates corrupt files
+    data_dir = tmp_path / "data"
+    cfg_path = data_dir / "config.json"
+    rclone_path = data_dir / "secrets" / "rclone.conf"
+    atomic_write_private_text(
+        rclone_path,
+        "\n".join(
+            [
+                "[gdrive_master]",
+                "type = drive",
+                "client_secret = GOCSPX-RcloneSecretVal12345",
+                'token = {"access_token":"ya29.AccessTok987654321","refresh_token":"1//0gRefreshTok987654321"}',
+            ]
+        ),
+    )
+    cfg = default_config(data_dir=data_dir)
+    cfg.rclone_conf = str(rclone_path)
+    cfg.proxy_url = "socks5h://proxyuser:ProxyPassSecret99@127.0.0.1:1080"
+    cfg.oauth_client = OAuthClientConfig(client_id="cid", client_secret="GOCSPX-ConfigClientSecret88")
+    save_config(cfg_path, cfg)
+
+    collected = collect_known_secrets(cfg_path)
+    for expected_secret in (
+        "GOCSPX-ConfigClientSecret88",
+        "ProxyPassSecret99",
+        "GOCSPX-RcloneSecretVal12345",
+        "ya29.AccessTok987654321",
+        "1//0gRefreshTok987654321",
+    ):
+        assert expected_secret in collected
+
+    # Malformed config.json must never raise in collect_known_secrets
+    corrupt_cfg = tmp_path / "corrupt" / "config.json"
+    corrupt_cfg.parent.mkdir(parents=True)
+    corrupt_cfg.write_text("{not-valid-json", encoding="utf-8")
+    assert isinstance(collect_known_secrets(corrupt_cfg), list)
+
+
+def test_new_model_fields_and_redact_secrets_patterns(tmp_path: Path) -> None:
+    proj = ProjectRuntimeState(
+        lease_state=LeaseState.CLOUD_IN_PROGRESS,
+        last_push_note="handoff note",
+        last_push_worktree="E:/wt/feature-a",
+    )
+    proj_dict = proj.to_dict()
+    assert proj_dict["last_push_note"] == "handoff note"
+    assert proj_dict["last_push_worktree"] == "E:/wt/feature-a"
+    assert ProjectRuntimeState.from_dict(proj_dict) == proj
+    # Legacy dict without new fields defaults cleanly to ""
+    legacy_proj = ProjectRuntimeState.from_dict({"lease_state": "local_active"})
+    assert legacy_proj.last_push_note == ""
+    assert legacy_proj.last_push_worktree == ""
+
+    ds = DaemonStatus(
+        pid=1234,
+        started_at="2026-12-06T00:00:00Z",
+        poll_interval_sec=15,
+        create_time_ns=987654321012345,
+    )
+    ds_path = tmp_path / "daemon.json"
+    save_daemon_status(ds_path, ds)
+    loaded_ds = load_daemon_status(ds_path)
+    assert loaded_ds == ds
+    assert loaded_ds.poll_interval_sec == 15
+    assert loaded_ds.create_time_ns == 987654321012345
+    legacy_ds = DaemonStatus.from_dict({"pid": 99})
+    assert legacy_ds.poll_interval_sec == 0
+    assert legacy_ds.create_time_ns == 0
+
+    sample = (
+        "gocs=GOCSPX-AbCdEfGhIjKlMnOp1234 "
+        "rt=1//0gStandaloneRefreshTokenAbcdef1234 "
+        "p1=http://alice:myHttpPass123@127.0.0.1:7890 "
+        "p2=socks5h://bob:mySocksPass456@proxy.example.com:1080 "
+        "repr={'refresh_token': 'reprRefreshVal', 'client_secret': 'reprSecretVal', 'access_token': 'reprAccessVal'} "
+        'safe_json={"proxy":"http://127.0.0.1:7890","email":"alice@example.com"}'
+    )
+    redacted = redact_secrets(sample)
+    assert "GOCSPX-***REDACTED***" in redacted
+    assert "1//***REDACTED***" in redacted
+    assert "http://alice:***REDACTED***@127.0.0.1:7890" in redacted
+    assert "socks5h://bob:***REDACTED***@proxy.example.com:1080" in redacted
+    assert "'refresh_token': '***REDACTED***'" in redacted
+    assert "'client_secret': '***REDACTED***'" in redacted
+    assert "'access_token': '***REDACTED***'" in redacted
+    # Non-credential proxy + adjacent email in JSON must remain intact
+    assert '{"proxy":"http://127.0.0.1:7890","email":"alice@example.com"}' in redacted
+    for leaked in (
+        "AbCdEfGhIjKlMnOp1234",
+        "0gStandaloneRefreshTokenAbcdef1234",
+        "myHttpPass123",
+        "mySocksPass456",
+        "reprRefreshVal",
+        "reprSecretVal",
+        "reprAccessVal",
+    ):
+        assert leaked not in redacted

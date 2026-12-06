@@ -189,14 +189,18 @@ Cloud return archives originate from an untrusted browser environment and are tr
 
 | Module | Responsibility |
 | :--- | :--- |
+| `src/antigravity_chrome_sync/__main__.py` | Module entrypoint enabling `python -m antigravity_chrome_sync` |
 | `src/antigravity_chrome_sync/cli.py` | CLI parser, human & `--json` output envelopes, secret scrubbing, error code mapping |
-| `src/antigravity_chrome_sync/auth.py` | Master Google Drive OAuth flow via `rclone authorize`, custom `client_id`/`client_secret` persistence |
+| `src/antigravity_chrome_sync/auth.py` | Master Google Drive OAuth flow via `rclone authorize`, custom `client_id`/`client_secret` & proxy persistence |
+| `src/antigravity_chrome_sync/doctor.py` | Offline & online diagnostic checks for `git`, `rclone`, proxy connectivity, and OAuth token health |
 | `src/antigravity_chrome_sync/engine.py` | High-level orchestration (`status`, `projects`, `accounts`, `push`, `pull`, `merge`, `cleanup-worktree`, `post-commit` hooks) |
 | `src/antigravity_chrome_sync/git_capsule.py` | `git bundle` creation, temporary-index WIP capture, `HANDOFF.md` rendering, return inspection & worktree landing |
 | `src/antigravity_chrome_sync/drive_client.py` | Pure-stdlib Google Drive REST API v3 client (multipart/resumable upload, download, `move_to_applied`, silent ACL sync, OAuth refresh) + `rclone` transport |
-| `src/antigravity_chrome_sync/security.py` | `.gitignore` matcher, sensitive path & content regex scanner, two-pass `safe_extract_zip`, `clean_git_env` |
+| `src/antigravity_chrome_sync/security.py` | `.gitignore` matcher, sensitive path & content regex scanner, two-pass `safe_extract_zip` (with zip-bomb & device guards), `clean_git_env` |
 | `src/antigravity_chrome_sync/config_store.py` | Data directory resolution, cross-process file locks, atomic JSON persistence, dedup ring, baton `LeaseState` transitions |
+| `src/antigravity_chrome_sync/prompt_gen.py` | Bilingual (`zh`/`en`) Web Gemini relay prompt generator (`git-bundle` & `snapshot` modes) and cross-platform clipboard helper |
+| `src/antigravity_chrome_sync/web.py` | Opt-in localhost (`127.0.0.1`) Web dashboard with `Host`/`Origin` DNS-rebinding protection and `X-ACSync-Token` CSRF validation |
 | `src/antigravity_chrome_sync/orca_bridge.py` | Optional Orca CLI child-worktree integration with seamless fallback to `git worktree` |
-| `src/antigravity_chrome_sync/daemon.py` | Opt-in detached background poller with POSIX signal / Windows `kernel32` PID liveness & graceful stop |
-| `src/antigravity_chrome_sync/proxy_env.py` | Subprocess proxy normalization and localhost-bypassing `urllib` opener |
+| `src/antigravity_chrome_sync/daemon.py` | Opt-in detached background poller with OS instance lock, PID creation-time guard & graceful stop |
+| `src/antigravity_chrome_sync/proxy_env.py` | Subprocess proxy normalization and HTTP/HTTPS/SOCKS5 localhost-bypassing `urllib` opener |
 | `src/antigravity_chrome_sync/models.py` | Dataclasses, `LeaseState` / `ErrorCode` enums, `CliResult` JSON contract, `StderrLogger`, `redact_secrets` |

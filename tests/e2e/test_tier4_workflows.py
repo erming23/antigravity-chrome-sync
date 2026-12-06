@@ -544,7 +544,16 @@ def test_t4_06_multi_account_onboarding_and_offboarding_governance(e2e_env) -> N
     """T4-06: Custom OAuth auth_master_drive -> onboard 2 accounts -> sync-perms -> push -> offboard 1 safely."""
     _, iso_script, iso_conf = _copy_isolated_auth_repo(e2e_env, folder_name="iso_auth_t4_06")
     auth_proc = subprocess.run(
-        [sys.executable, str(iso_script), "--client-id", "gov-cid", "--client-secret", "gov-csec-secret"],
+        [
+            sys.executable,
+            str(iso_script),
+            "--client-id",
+            "gov-cid",
+            "--client-secret",
+            "gov-csec-secret",
+            "--proxy-url",
+            e2e_env.fake_drive.proxy_url,
+        ],
         env=e2e_env.env,
         stdin=subprocess.DEVNULL,
         capture_output=True,

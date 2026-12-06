@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import stat
 import subprocess
@@ -365,7 +366,18 @@ def test_safe_extract_zip_and_collect_reject_ntfs_junction(
             stdin=subprocess.DEVNULL,
         )
         assert mk_root.returncode == 0, mk_root.stdout + mk_root.stderr
-        assert dest_j.is_junction() is True
+        from antigravity_chrome_sync.security import _is_reparse_point
+
+        assert _is_reparse_point(dest_j) is True
+        if hasattr(dest_j, "is_junction"):
+            assert dest_j.is_junction() is True
+
+        # Verify Python 3.10/3.11 fallback when Path.is_junction is absent
+        with monkeypatch.context() as mp:
+            mp.delattr(Path, "is_junction", raising=False)
+            assert _is_reparse_point(dest_j) is True
+            with pytest.raises(ZipTraversalError):
+                safe_extract_zip(zip_root, dest_j)
 
         with pytest.raises(ZipTraversalError):
             safe_extract_zip(zip_root, dest_j)
@@ -412,3 +424,146 @@ def test_safe_extract_zip_and_collect_reject_ntfs_junction(
         monkeypatch.setattr(Path, "is_junction", fake_is_junction, raising=False)
         with pytest.raises(ZipTraversalError):
             safe_extract_zip(zip_root, dest_j)
+
+
+def test_safe_extract_zip_zip_bomb_limits_spoofed_header_special_modes_and_windows_names(
+    tmp_path: Path,
+) -> None:
+    # 1. max_entries limit rejected in Pass 1 before creating dest
+    many_zip = tmp_path / "many.zip"
+    with zipfile.ZipFile(many_zip, "w") as zf:
+        for i in range(6):
+            zf.writestr(f"f_{i}.txt", "x")
+    dest_many = tmp_path / "dest_many"
+    with pytest.raises(ZipTraversalError, match="max_entries"):
+        safe_extract_zip(many_zip, dest_many, max_entries=5)
+    assert not dest_many.exists()
+
+    # 2. Declared file_size / total_bytes rejected in Pass 1
+    big_zip = tmp_path / "big.zip"
+    with zipfile.ZipFile(big_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("a.txt", "a" * 200)
+        zf.writestr("b.txt", "b" * 200)
+    dest_single = tmp_path / "dest_single"
+    with pytest.raises(ZipTraversalError, match="max_single_file_bytes"):
+        safe_extract_zip(big_zip, dest_single, max_single_file_bytes=100)
+    assert not dest_single.exists()
+
+    dest_total = tmp_path / "dest_total"
+    with pytest.raises(ZipTraversalError, match="max_total_bytes"):
+        safe_extract_zip(big_zip, dest_total, max_single_file_bytes=250, max_total_bytes=300)
+    assert not dest_total.exists()
+
+    # 3. Pass-2 streaming byte check catches spoofed ZipInfo.file_size=0 and cleans up extracted files
+    spoof_zip = tmp_path / "spoof.zip"
+    with zipfile.ZipFile(spoof_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("first_ok.txt", "ok")
+        zf.writestr("bomb.txt", "")
+    orig_zf_open = zipfile.ZipFile.open
+
+    def _spoofed_open(self: zipfile.ZipFile, name: object, mode: str = "r", *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        fname = name.filename if isinstance(name, zipfile.ZipInfo) else str(name)
+        if fname == "bomb.txt":
+            return io.BytesIO(b"Z" * 1024)
+        return orig_zf_open(self, name, mode, *args, **kwargs)  # type: ignore[arg-type]
+
+    dest_spoof = tmp_path / "dest_spoof"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(zipfile.ZipFile, "open", _spoofed_open)
+        with pytest.raises(ZipTraversalError, match="max_single_file_bytes"):
+            safe_extract_zip(spoof_zip, dest_spoof, max_single_file_bytes=256)
+    assert not (dest_spoof / "first_ok.txt").exists()
+    assert not (dest_spoof / "bomb.txt").exists()
+    assert not dest_spoof.exists()
+
+    # 4. Special Unix modes (FIFO, socket, char/block devices) rejected
+    for mode_bits in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK):
+        sp_zip = tmp_path / f"special_{mode_bits}.zip"
+        with zipfile.ZipFile(sp_zip, "w") as zf:
+            info = zipfile.ZipInfo("special_entry")
+            info.create_system = 3
+            info.external_attr = (mode_bits | 0o600) << 16
+            zf.writestr(info, "")
+        with pytest.raises(ZipTraversalError):
+            safe_extract_zip(sp_zip, tmp_path / f"dest_sp_{mode_bits}")
+
+    # 5. Windows reserved device names & trailing dot/space segments rejected
+    bad_win_entries = [
+        "NUL",
+        "nul.txt",
+        "sub/CON.py",
+        "PRN.md",
+        "aux.json",
+        "com1.log",
+        "LPT9.tar.gz",
+        ".git./config",
+        "trailing./file.txt",
+        "trailing /file.txt",
+        "file.txt ",
+        "file.txt.",
+    ]
+    for idx, entry_name in enumerate(bad_win_entries):
+        wz = tmp_path / f"win_bad_{idx}.zip"
+        with zipfile.ZipFile(wz, "w") as zf:
+            zf.writestr(entry_name, "bad")
+        dest_wz = tmp_path / f"dest_wz_{idx}"
+        with pytest.raises(ZipTraversalError):
+            safe_extract_zip(wz, dest_wz)
+        assert not dest_wz.exists()
+
+
+def test_credentials_source_code_not_falsely_blocked_and_utf16_bom_secrets_detected(
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / "cred_proj"
+    (proj / "src" / "auth").mkdir(parents=True)
+    (proj / "ui").mkdir(parents=True)
+
+    # Benign source code files with 'credentials' in name must NOT be blocked
+    cred_py = proj / "src" / "auth" / "credentials.py"
+    cred_py.write_text("class CredentialsManager:\n    pass\n", encoding="utf-8")
+    cred_tsx = proj / "ui" / "CredentialsModal.tsx"
+    cred_tsx.write_text("export function CredentialsModal() { return null; }\n", encoding="utf-8")
+    assert scan_sensitive_files([cred_py, cred_tsx], proj) == []
+
+    # Targeted credential config/data filenames ARE still blocked
+    targeted_blocked = [
+        proj / "credentials",
+        proj / "service-credentials.json",
+        proj / "db_credentials.yaml",
+        proj / ".git-credentials",
+        proj / "client_secret_oauth.json",
+        proj / ".npmrc",
+        proj / ".pypirc",
+        proj / ".netrc",
+        proj / "prod.tfvars",
+        proj / "terraform.tfstate.backup",
+        proj / "secrets.kdbx",
+    ]
+    for p in targeted_blocked:
+        p.write_text("placeholder\n", encoding="utf-8")
+    blocked_res = scan_sensitive_files(targeted_blocked, proj)
+    assert len(blocked_res) == len(targeted_blocked)
+    assert all(f.rule == "blocked_filename" for f in blocked_res)
+
+    # Source file credentials.py WITH real secret content IS flagged by content scan
+    gocspx_secret = "GOCSPX-AbCdEf1234567890XyZwVu"
+    cred_py.write_text(f'CLIENT_SECRET = "{gocspx_secret}"\n', encoding="utf-8")
+    py_findings = scan_sensitive_files([cred_py], proj)
+    assert len(py_findings) == 1
+    assert py_findings[0].rule == "token_pattern"
+    assert gocspx_secret not in py_findings[0].snippet
+
+    # UTF-16LE and UTF-16BE BOM files with secrets (including standalone 1// refresh token) are decoded & caught
+    utf16le_file = proj / "powershell_env.ps1"
+    utf16le_file.write_bytes(b"\xff\xfe" + f'$sec = "{gocspx_secret}"\r\n'.encode("utf-16-le"))
+
+    standalone_rt = "1//0gStandaloneRefreshTokenValue123456"
+    utf16be_file = proj / "be_notes.txt"
+    utf16be_file.write_bytes(b"\xfe\xff" + f"REFRESH={standalone_rt}\n".encode("utf-16-be"))
+
+    bom_findings = scan_sensitive_files([utf16le_file, utf16be_file], proj)
+    assert len(bom_findings) == 2
+    for f in bom_findings:
+        assert gocspx_secret not in f.snippet
+        assert standalone_rt not in f.snippet

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import contextlib
 import inspect
 import io
 import json
@@ -10,6 +11,7 @@ import os
 import secrets
 import socket
 import sys
+import threading
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,10 +20,14 @@ from typing import Any, Callable, Mapping, Sequence
 
 from antigravity_chrome_sync.config_store import (
     ConfigStoreError,
+    collect_known_secrets as _cs_collect_known_secrets,
     load_config,
     mutate_config,
+    mutate_state,
+    normalize_effective_repo_root,
     resolve_config_path,
     resolve_data_dir,
+    resolve_default_rclone_conf,
     resolve_repo_root,
     validate_proxy_url,
 )
@@ -29,8 +35,16 @@ from antigravity_chrome_sync.daemon import DaemonError, start_daemon, stop_daemo
 from antigravity_chrome_sync.drive_client import DriveClient, DriveError
 from antigravity_chrome_sync.engine import EngineError, HandoffEngine
 from antigravity_chrome_sync.git_capsule import CapsuleError
-from antigravity_chrome_sync.models import Config, ErrorCode, StderrLogger, redact_secrets
+from antigravity_chrome_sync.models import (
+    Config,
+    ErrorCode,
+    StderrLogger,
+    TokenHealth,
+    redact_secrets,
+    utc_now_iso,
+)
 from antigravity_chrome_sync.orca_bridge import OrcaBridge, OrcaError
+from antigravity_chrome_sync.proxy_env import detect_system_proxy, probe_google_connectivity
 from antigravity_chrome_sync.security import SecurityError, ZipTraversalError
 
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -39,6 +53,28 @@ _LOOPBACK_ERROR_MSG = (
 )
 _CSRF_HEADER = "X-ACSync-Token"
 _MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
+_CONSOLE_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'"
+)
+
+
+class _NullTextStream(io.TextIOBase):
+    """Zero-allocation text sink preventing unbounded StringIO memory growth."""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def flush(self) -> None:
+        return
 
 
 class _WebRequestError(Exception):
@@ -81,7 +117,46 @@ class _LocalThreadingHTTPServer(ThreadingHTTPServer):
         self.csrf_token = csrf_token
         self.engine = engine
         self.web_logger = logger
+        self.auth_lock = threading.Lock()
+        self._auth_cancel_event: threading.Event | None = None
+        self._auth_job_id: int = 0
+        self._auth_job: dict[str, Any] = {
+            "running": False,
+            "job_id": 0,
+            "phase": "idle",
+            "auth_url": "",
+            "error": "",
+            "started_at": "",
+            "finished_at": "",
+        }
         super().__init__(server_address, request_handler_class)
+
+    def get_auth_job_snapshot(self) -> dict[str, Any]:
+        with self.auth_lock:
+            return dict(self._auth_job)
+
+    def update_auth_job(self, job_id: int, **fields: Any) -> None:
+        with self.auth_lock:
+            if self._auth_job.get("job_id") == job_id:
+                self._auth_job.update(fields)
+
+    def cancel_auth_job(self) -> dict[str, Any]:
+        with self.auth_lock:
+            if self._auth_cancel_event is not None:
+                self._auth_cancel_event.set()
+            if self._auth_job.get("running"):
+                self._auth_job["running"] = False
+                self._auth_job["phase"] = "cancelled"
+                self._auth_job["auth_url"] = ""
+                self._auth_job["error"] = ""
+                self._auth_job["finished_at"] = utc_now_iso()
+            return dict(self._auth_job)
+
+    def server_close(self) -> None:
+        with self.auth_lock:
+            if self._auth_cancel_event is not None:
+                self._auth_cancel_event.set()
+        super().server_close()
 
 
 def _validate_loopback_host(host: str) -> str:
@@ -99,62 +174,19 @@ def _validate_port(port: int) -> int:
     return port
 
 
-def _collect_known_secrets(config_path: Path, repo_root: Path) -> list[str]:
-    found: list[str] = []
-    rclone_candidates: list[Path] = [repo_root / ".secrets" / "rclone.conf"]
-    remote_name = "gdrive_master"
+def _resolve_optional_repo_root(repo_root: Path | str | None) -> Path | None:
+    if repo_root is not None and str(repo_root).strip():
+        return resolve_repo_root(Path(repo_root))
+    return normalize_effective_repo_root(None)
 
-    if config_path.is_file():
-        try:
-            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-        except Exception:
-            raw_cfg = None
-        if isinstance(raw_cfg, dict):
-            oauth = raw_cfg.get("oauth_client")
-            if isinstance(oauth, dict):
-                csec = str(oauth.get("client_secret", "") or "").strip()
-                if csec:
-                    found.append(csec)
-            raw_rconf = str(raw_cfg.get("rclone_conf", "") or "").strip()
-            if raw_rconf:
-                cand = Path(raw_rconf).expanduser()
-                if not cand.is_absolute():
-                    cand = repo_root / cand
-                rclone_candidates.insert(0, cand)
-            raw_remote = str(raw_cfg.get("remote_name", "") or "").strip()
-            if raw_remote:
-                remote_name = raw_remote
 
-    for rconf in rclone_candidates:
-        if not rconf.is_file():
-            continue
-        try:
-            cp = configparser.ConfigParser(interpolation=None)
-            cp.optionxform = str
-            with rconf.open("r", encoding="utf-8") as fh:
-                cp.read_file(fh)
-            sections = [remote_name] if cp.has_section(remote_name) else cp.sections()
-            for sec in sections:
-                csec = cp.get(sec, "client_secret", fallback="").strip()
-                if csec:
-                    found.append(csec)
-                raw_tok = cp.get(sec, "token", fallback="").strip()
-                if raw_tok:
-                    found.append(raw_tok)
-                    try:
-                        tok_obj = json.loads(raw_tok)
-                    except Exception:
-                        tok_obj = None
-                    if isinstance(tok_obj, dict):
-                        for key in ("access_token", "refresh_token"):
-                            val = str(tok_obj.get(key, "") or "").strip()
-                            if val:
-                                found.append(val)
-        except Exception:
-            continue
-        break
-
-    return [item for item in found if len(item) >= 4]
+def _collect_known_secrets(
+    config_path: Path,
+    repo_root: Path | None,
+    *,
+    data_dir: Path | None = None,
+) -> list[str]:
+    return _cs_collect_known_secrets(config_path, repo_root=repo_root, data_dir=data_dir)
 
 
 def _sanitize_data(value: Any, extra_secrets: Sequence[str]) -> Any:
@@ -165,6 +197,32 @@ def _sanitize_data(value: Any, extra_secrets: Sequence[str]) -> Any:
     if isinstance(value, (list, tuple)):
         return [_sanitize_data(item, extra_secrets) for item in value]
     return value
+
+
+def _has_drive_credentials(cfg: Config, *, data_dir: Path, repo_root: Path | None) -> bool:
+    raw_conf = (cfg.rclone_conf or "").strip()
+    if raw_conf:
+        cand = Path(raw_conf).expanduser()
+        if not cand.is_absolute():
+            base_dir = repo_root if repo_root is not None else data_dir
+            cand = base_dir / cand
+        conf_path = cand.resolve(strict=False)
+    else:
+        conf_path = resolve_default_rclone_conf(data_dir=data_dir, repo_root=repo_root)
+
+    if not conf_path.is_file():
+        return False
+    try:
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.optionxform = str
+        with conf_path.open("r", encoding="utf-8") as fh:
+            cp.read_file(fh)
+        remote = (cfg.remote_name or "gdrive_master").strip() or "gdrive_master"
+        if not cp.has_section(remote):
+            return False
+        return bool(cp.get(remote, "token", fallback="").strip())
+    except Exception:
+        return False
 
 
 def _coerce_optional_bool(raw: Any, field_name: str) -> bool | None:
@@ -190,6 +248,182 @@ def _coerce_optional_bool(raw: Any, field_name: str) -> bool | None:
 def _coerce_bool(raw: Any, field_name: str, *, default: bool = False) -> bool:
     parsed = _coerce_optional_bool(raw, field_name)
     return default if parsed is None else parsed
+
+
+def _normalize_user_proxy_input(raw_proxy: str) -> str:
+    """Allow beginner-friendly bare host:port (e.g. 127.0.0.1:7890 -> http://127.0.0.1:7890)."""
+    if raw_proxy and raw_proxy == raw_proxy.strip() and "://" not in raw_proxy:
+        cand = f"http://{raw_proxy}"
+        parsed = urllib.parse.urlsplit(cand)
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if parsed.hostname and port is not None and 1 <= port <= 65535:
+            return cand
+    return raw_proxy
+
+
+def _friendly_auth_error_message(
+    raw_err: str,
+    *,
+    proxy_url: str,
+    detected_proxy: str,
+) -> str:
+    lowered = raw_err.lower()
+    if "cancelled" in lowered or "canceled" in lowered:
+        return "已取消等待浏览器登录。你可以核对代理地址后重新点击登录。"
+    if any(
+        kw in lowered
+        for kw in (
+            "timed out",
+            "oauth2.googleapis.com",
+            "googleapis.com",
+            "dial tcp",
+            "connectex",
+            "i/o timeout",
+            "connection refused",
+        )
+    ):
+        if not proxy_url:
+            if detected_proxy:
+                hint = f"（已检测到本机系统代理 {detected_proxy}，请确认输入框保留该地址后再试）"
+            else:
+                hint = "（若电脑需开 Clash / v2rayN 才能访问谷歌，请先在左侧填好本地代理地址，如 http://127.0.0.1:7890）"
+            return (
+                f"连接谷歌服务器超时：浏览器虽然完成了点击授权，但后台没能连上谷歌换取登录凭证{hint}。"
+                f" 详情：{raw_err}"
+            )
+        return (
+            f"通过代理 {proxy_url} 连接谷歌超时，请检查代理软件是否已启动且端口填写正确。"
+            f" 详情：{raw_err}"
+        )
+    return raw_err
+
+
+def _execute_drive_auth(
+    srv: _LocalThreadingHTTPServer,
+    *,
+    cancel_event: threading.Event | None = None,
+    job_id: int | None = None,
+    fallback_proxy: str = "",
+) -> tuple[int, ErrorCode | None, str]:
+    from antigravity_chrome_sync import auth as auth_mod
+    from antigravity_chrome_sync.doctor import _resolve_rclone_exe
+    from antigravity_chrome_sync.rclone_installer import install_managed_rclone
+
+    eng = srv.engine
+    cfg_now = load_config(eng.config_path, repo_root=eng.repo_root)
+    effective_proxy = (cfg_now.proxy_url or fallback_proxy or "").strip()
+
+    sig = inspect.signature(auth_mod.run_auth_flow)
+    supports_streams = "out_stream" in sig.parameters and "err_stream" in sig.parameters
+
+    # 3-stage smart connectivity probe when no explicit proxy was provided:
+    # 1) Try direct connection -> 2) Try detected system proxy -> 3) Require user proxy
+    if not effective_proxy and supports_streams:
+        if job_id is not None:
+            srv.update_auth_job(job_id, phase="probing_network")
+        probe = probe_google_connectivity(configured_proxy="")
+        if not probe.get("reachable"):
+            return (
+                1,
+                ErrorCode.NETWORK_ERROR,
+                str(probe.get("message") or "无法连接谷歌服务器，请填写可用的本地代理地址。"),
+            )
+        effective_proxy = str(probe.get("proxy_url") or "").strip()
+
+    resolved_rclone = _resolve_rclone_exe(
+        cfg_now.rclone_exe,
+        eng.repo_root,
+        data_dir=eng.data_dir,
+    )
+    if resolved_rclone is None or not resolved_rclone.is_file():
+        if job_id is not None:
+            srv.update_auth_job(job_id, phase="installing_rclone")
+        inst = install_managed_rclone(
+            data_dir=eng.data_dir,
+            proxy_url=effective_proxy,
+            version="latest",
+            force=False,
+        )
+        installed_exe = str(inst["rclone_exe"])
+
+        def _save_installed_exe(cfg: Config) -> None:
+            cfg.rclone_exe = installed_exe
+
+        cfg_now, _ = mutate_config(
+            eng.config_path,
+            _save_installed_exe,
+            repo_root=eng.repo_root,
+        )
+
+    if job_id is not None:
+        srv.update_auth_job(job_id, phase="waiting_browser")
+
+    auth_argv = [
+        f"--data-dir={eng.data_dir}",
+        f"--config={eng.config_path}",
+        "--open-browser",
+    ]
+    if effective_proxy and not cfg_now.proxy_url:
+        auth_argv.append(f"--proxy-url={effective_proxy}")
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+
+    def _on_auth_url(url: str) -> None:
+        if job_id is not None and url.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:")):
+            srv.update_auth_job(job_id, auth_url=url)
+
+    def _on_callback() -> None:
+        if job_id is not None:
+            srv.update_auth_job(job_id, phase="verifying", auth_url="")
+
+    call_kwargs: dict[str, Any] = {"repo_root": eng.repo_root}
+    if "cancel_event" in sig.parameters:
+        call_kwargs["cancel_event"] = cancel_event
+    if "timeout_sec" in sig.parameters:
+        call_kwargs["timeout_sec"] = 120.0
+    if "on_auth_url" in sig.parameters:
+        call_kwargs["on_auth_url"] = _on_auth_url
+    if "on_callback_received" in sig.parameters:
+        call_kwargs["on_callback_received"] = _on_callback
+
+    if supports_streams:
+        call_kwargs["out_stream"] = out_buf
+        call_kwargs["err_stream"] = err_buf
+        auth_rc, auth_code = auth_mod.run_auth_flow(auth_argv, **call_kwargs)
+    else:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            auth_rc, auth_code = auth_mod.run_auth_flow(auth_argv, **call_kwargs)
+
+    known = _collect_known_secrets(eng.config_path, eng.repo_root, data_dir=eng.data_dir)
+    for s in known:
+        srv.web_logger.add_secret(s)
+
+    if auth_rc != 0:
+        raw_err = err_buf.getvalue().strip() or out_buf.getvalue().strip() or "Google Drive sign-in failed"
+        clean_err = redact_secrets(raw_err, known)
+        friendly_err = _friendly_auth_error_message(
+            clean_err,
+            proxy_url=effective_proxy,
+            detected_proxy=detect_system_proxy(),
+        )
+        return auth_rc, (auth_code or ErrorCode.AUTH_ERROR), friendly_err
+
+    if effective_proxy and not cfg_now.proxy_url:
+        def _persist_detected_proxy(cfg: Config) -> None:
+            if not cfg.proxy_url:
+                cfg.proxy_url = effective_proxy
+
+        mutate_config(eng.config_path, _persist_detected_proxy, repo_root=eng.repo_root)
+
+    def _mark_healthy(st: Any) -> None:
+        st.token_health = TokenHealth(valid=True, checked_at=utc_now_iso(), error="")
+
+    mutate_state(eng.data_dir / "state.json", _mark_healthy)
+    return 0, None, ""
 
 
 def _require_str(body: Mapping[str, Any], key: str, *, fallback_key: str = "") -> str:
@@ -243,6 +477,28 @@ def _fallback_relay_prompt(
         else "Start from the bundled HEAD branch."
     )
 
+    if mode == "snapshot":
+        return (
+            f"# Relay Baton Handoff — {project_name}\n\n"
+            f"## Shared Google Drive Location\n"
+            f"- Folder: `{drive_folder_path}`\n"
+            f"- Base Capsule: `{archive_name}` (mode: `snapshot`)\n"
+            f"- Task Note: {note_line}\n\n"
+            f"## 1. Continuous Multi-Round Check (Check First)\n"
+            f"Before unpacking `{archive_name}`, list `{drive_folder_path}` in Google Drive:\n"
+            f"- If a newer unarchived `{project_name}-from-gemini-*.zip` exists from an earlier cloud round, continue from that newest `{project_name}-from-gemini-*.zip` instead of `{archive_name}`.\n"
+            f"- Otherwise, unpack `{archive_name}`.\n\n"
+            f"## 2. Inspect & Edit Snapshot Files\n"
+            f"- Read `HANDOFF.md` and `.handoff_context/` (`MANIFEST.json`, `PROJECT_TREE.txt`).\n"
+            f"- Edit the extracted project files directly (directory snapshot mode — no Git bundle).\n\n"
+            f"## 3. Return Capsule Packaging Rules\n"
+            f"1. Ensure no secrets or credentials (`.env`, `.secrets/`, private keys, tokens) are included.\n"
+            f"2. Package the updated project files + updated `HANDOFF.md` into:\n"
+            f"   `{project_name}-from-gemini-<YYYYMMDD-HHMMSS>.zip`\n"
+            f"3. Upload `{project_name}-from-gemini-<YYYYMMDD-HHMMSS>.zip` to `{drive_folder_path}`.\n"
+            f"4. Never overwrite `{archive_name}` and never delete or trash existing files in Google Drive.\n"
+        )
+
     return (
         f"# Relay Baton Handoff — {project_name}\n\n"
         f"## Shared Google Drive Location\n"
@@ -265,7 +521,7 @@ def _fallback_relay_prompt(
         f"## 3. Return Capsule Packaging Rules\n"
         f"1. Commit all edits cleanly inside `workspace` (`git add -A && git commit -m \"...\"`), then run:\n"
         f"   ```bash\n"
-        f"   git bundle create return.bundle HEAD\n"
+        f"   git bundle create ../return.bundle HEAD\n"
         f"   ```\n"
         f"2. Package `return.bundle` (or updated workspace files in snapshot mode) + updated `HANDOFF.md` into:\n"
         f"   `{project_name}-from-gemini-<YYYYMMDD-HHMMSS>.zip`\n"
@@ -391,6 +647,7 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving the Precision Relay Telemetry Console and local REST API."""
 
     server_version = "ACSyncLocalConsole/0.1"
+    timeout = 30
 
     @property
     def _local_server(self) -> _LocalThreadingHTTPServer:
@@ -406,6 +663,7 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
         body: bytes,
         *,
         content_type: str,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> None:
         try:
             self.send_response(status_code)
@@ -414,6 +672,11 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            if content_type.startswith("text/html"):
+                self.send_header("Content-Security-Policy", _CONSOLE_CSP)
+            if extra_headers:
+                for hdr_k, hdr_v in extra_headers.items():
+                    self.send_header(hdr_k, hdr_v)
             self.end_headers()
             if body:
                 self.wfile.write(body)
@@ -422,7 +685,11 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status_code: int, payload: Mapping[str, Any]) -> None:
         srv = self._local_server
-        secrets_list = _collect_known_secrets(srv.engine.config_path, srv.engine.repo_root)
+        secrets_list = _collect_known_secrets(
+            srv.engine.config_path,
+            srv.engine.repo_root,
+            data_dir=srv.engine.data_dir,
+        )
         safe_payload = _sanitize_data(dict(payload), secrets_list)
         encoded = json.dumps(safe_payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(
@@ -449,7 +716,11 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         code_str = code.value if isinstance(code, ErrorCode) else str(code)
         srv = self._local_server
-        secrets_list = _collect_known_secrets(srv.engine.config_path, srv.engine.repo_root)
+        secrets_list = _collect_known_secrets(
+            srv.engine.config_path,
+            srv.engine.repo_root,
+            data_dir=srv.engine.data_dir,
+        )
         safe_msg = redact_secrets(str(message), secrets_list)
         safe_details = _sanitize_data(dict(details) if details else {}, secrets_list)
         self._send_json(
@@ -461,6 +732,62 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
                 "details": safe_details,
             },
         )
+
+    def _verify_host_and_origin(self, *, is_mutation: bool) -> bool:
+        server_port = int(self._local_server.server_address[1])
+        host_headers = self.headers.get_all("Host") or []
+        raw_host = host_headers[0].strip().lower() if len(host_headers) == 1 else ""
+
+        allowed_hosts = {
+            f"127.0.0.1:{server_port}",
+            f"localhost:{server_port}",
+            f"[::1]:{server_port}",
+        }
+        if server_port == 80:
+            allowed_hosts.update({"127.0.0.1", "localhost", "[::1]"})
+
+        if not raw_host or raw_host not in allowed_hosts:
+            self._send_error_json(
+                403,
+                "HOST_FORBIDDEN",
+                "Missing or forbidden Host header for loopback web console",
+            )
+            return False
+
+        route = urllib.parse.urlsplit(self.path).path
+        if is_mutation or route.startswith("/api/"):
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                self._send_error_json(
+                    403,
+                    "ORIGIN_FORBIDDEN",
+                    "Cross-site request rejected by Sec-Fetch-Site policy",
+                )
+                return False
+
+            raw_origin = self.headers.get("Origin")
+            if raw_origin is not None:
+                origin_norm = raw_origin.strip().lower()
+                allowed_origins = {
+                    f"http://127.0.0.1:{server_port}",
+                    f"http://localhost:{server_port}",
+                    f"http://[::1]:{server_port}",
+                }
+                if server_port == 80:
+                    allowed_origins.update({
+                        "http://127.0.0.1",
+                        "http://localhost",
+                        "http://[::1]",
+                    })
+                if origin_norm not in allowed_origins:
+                    self._send_error_json(
+                        403,
+                        "ORIGIN_FORBIDDEN",
+                        "Missing or non-loopback Origin header rejected",
+                    )
+                    return False
+
+        return True
 
     def _verify_csrf(self) -> bool:
         provided = (self.headers.get(_CSRF_HEADER) or "").strip()
@@ -520,6 +847,9 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._verify_host_and_origin(is_mutation=False):
+            return
+
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path
 
@@ -541,9 +871,25 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
                 status_data = eng.get_status(check_token=check_token)
                 cfg = load_config(eng.config_path, repo_root=eng.repo_root)
                 status_data["proxy_url"] = cfg.proxy_url
+                status_data["detected_system_proxy"] = detect_system_proxy()
                 status_data["poll_interval_sec"] = cfg.daemon.poll_interval_sec
                 status_data["remote_name"] = cfg.remote_name
+                status_data["credentials_configured"] = _has_drive_credentials(
+                    cfg,
+                    data_dir=eng.data_dir,
+                    repo_root=eng.repo_root,
+                )
+                status_data["custom_oauth_configured"] = cfg.oauth_client.is_configured()
+                status_data["oauth_client_id"] = cfg.oauth_client.client_id
+                status_data["auth_job"] = self._local_server.get_auth_job_snapshot()
                 self._send_ok(status_data)
+                return
+
+            if route == "/api/network/probe":
+                eng = self._local_server.engine
+                cfg = load_config(eng.config_path, repo_root=eng.repo_root)
+                probe_data = probe_google_connectivity(configured_proxy=cfg.proxy_url)
+                self._send_ok(probe_data)
                 return
 
             if route.startswith("/api/"):
@@ -555,6 +901,9 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
             self._handle_exception(exc)
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._verify_host_and_origin(is_mutation=True):
+            return
+
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path
 
@@ -673,7 +1022,7 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
 
         if route == "/api/prompt":
             proj_name = _require_str(body, "project", fallback_key="project_name")
-            note = _optional_str(body, "note") or ""
+            raw_note = _optional_str(body, "note")
             lang = _optional_str(body, "lang") or "zh"
             status_snapshot = eng.get_status(check_token=False)
             matched = next(
@@ -686,6 +1035,7 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
                     f"Project '{proj_name}' not found",
                     details={"name": proj_name},
                 )
+            note = str(matched.get("last_push_note", "") or "") if raw_note is None else raw_note
             wip_override = _coerce_optional_bool(body.get("include_wip"), "include_wip")
             wip_flag = bool(matched.get("include_wip", False)) if wip_override is None else wip_override
             mode_str = "git-bundle" if matched.get("is_git") else "snapshot"
@@ -776,10 +1126,155 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
                 repo_root=eng.repo_root,
             )
 
+        if route == "/api/auth/cancel":
+            cancelled_job = self._local_server.cancel_auth_job()
+            return {
+                "cancelled": True,
+                "auth_job": cancelled_job,
+            }
+
+        if route == "/api/auth/login":
+            srv = self._local_server
+            async_mode = _coerce_bool(body.get("async"), "async", default=False)
+            has_login_proxy = "proxy_url" in body and body["proxy_url"] is not None
+            validated_login_proxy: str | None = None
+            if has_login_proxy:
+                if not isinstance(body["proxy_url"], str):
+                    raise _WebRequestError(
+                        400,
+                        ErrorCode.INVALID_ARGS.value,
+                        "Field 'proxy_url' must be a string",
+                    )
+                normalized_raw = _normalize_user_proxy_input(body["proxy_url"])
+                validated_login_proxy = validate_proxy_url(normalized_raw, path=eng.config_path)
+
+                def _save_login_proxy(cfg: Config) -> None:
+                    cfg.proxy_url = validated_login_proxy or ""
+
+                mutate_config(eng.config_path, _save_login_proxy, repo_root=eng.repo_root)
+
+            fallback_proxy = ""
+
+            if async_mode:
+                cancel_ev = threading.Event()
+                with srv.auth_lock:
+                    if srv._auth_cancel_event is not None:
+                        srv._auth_cancel_event.set()
+                    srv._auth_job_id += 1
+                    job_id = srv._auth_job_id
+                    srv._auth_cancel_event = cancel_ev
+                    srv._auth_job = {
+                        "running": True,
+                        "job_id": job_id,
+                        "phase": "starting",
+                        "auth_url": "",
+                        "error": "",
+                        "started_at": utc_now_iso(),
+                        "finished_at": "",
+                    }
+                    initial_snapshot = dict(srv._auth_job)
+
+                def _bg_auth_worker() -> None:
+                    try:
+                        rc, _code, err_msg = _execute_drive_auth(
+                            srv,
+                            cancel_event=cancel_ev,
+                            job_id=job_id,
+                            fallback_proxy=fallback_proxy,
+                        )
+                        if cancel_ev.is_set():
+                            srv.update_auth_job(
+                                job_id,
+                                running=False,
+                                phase="cancelled",
+                                auth_url="",
+                                error="",
+                                finished_at=utc_now_iso(),
+                            )
+                        elif rc == 0:
+                            srv.update_auth_job(
+                                job_id,
+                                running=False,
+                                phase="succeeded",
+                                auth_url="",
+                                error="",
+                                finished_at=utc_now_iso(),
+                            )
+                        else:
+                            srv.update_auth_job(
+                                job_id,
+                                running=False,
+                                phase="failed",
+                                auth_url="",
+                                error=err_msg,
+                                finished_at=utc_now_iso(),
+                            )
+                    except Exception as bg_exc:
+                        known_bg = _collect_known_secrets(
+                            eng.config_path,
+                            eng.repo_root,
+                            data_dir=eng.data_dir,
+                        )
+                        safe_bg = redact_secrets(str(bg_exc), known_bg)
+                        srv.update_auth_job(
+                            job_id,
+                            running=False,
+                            phase="failed",
+                            auth_url="",
+                            error=safe_bg,
+                            finished_at=utc_now_iso(),
+                        )
+
+                threading.Thread(
+                    target=_bg_auth_worker,
+                    name=f"acsync-web-auth-{job_id}",
+                    daemon=True,
+                ).start()
+                return {
+                    "started": True,
+                    "authorized": False,
+                    "auth_job": initial_snapshot,
+                }
+
+            srv.cancel_auth_job()
+            auth_rc, auth_code, err_msg = _execute_drive_auth(
+                srv,
+                cancel_event=None,
+                job_id=None,
+                fallback_proxy=fallback_proxy,
+            )
+            if auth_rc != 0:
+                raise _WebRequestError(
+                    401,
+                    (auth_code or ErrorCode.AUTH_ERROR).value,
+                    err_msg,
+                )
+            return {
+                "authorized": True,
+                "credentials_configured": True,
+            }
+
         if route == "/api/settings":
             has_proxy = "proxy_url" in body and body["proxy_url"] is not None
             has_root = "drive_root_folder" in body and body["drive_root_folder"] is not None
             has_interval = "poll_interval_sec" in body and body["poll_interval_sec"] is not None
+            has_cid = "client_id" in body and body["client_id"] is not None
+            has_csec = "client_secret" in body and body["client_secret"] is not None
+
+            validated_oauth: tuple[str, str] | None = None
+            if has_cid or has_csec:
+                from antigravity_chrome_sync.auth import validate_oauth_pair
+
+                raw_cid = str(body.get("client_id") or "").strip()
+                raw_csec = str(body.get("client_secret") or "").strip()
+                try:
+                    validated_oauth = validate_oauth_pair(raw_cid, raw_csec)
+                except ValueError as exc:
+                    raise _WebRequestError(
+                        400,
+                        ErrorCode.INVALID_ARGS.value,
+                        str(exc),
+                    ) from exc
 
             validated_proxy: str | None = None
             if has_proxy:
@@ -790,7 +1285,7 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
                         "Field 'proxy_url' must be a string",
                     )
                 validated_proxy = validate_proxy_url(
-                    body["proxy_url"],
+                    _normalize_user_proxy_input(body["proxy_url"]),
                     path=eng.config_path,
                 )
 
@@ -849,17 +1344,23 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
                     cfg.drive_root_folder_id = ""
                 if validated_interval is not None:
                     cfg.daemon.poll_interval_sec = validated_interval
+                if validated_oauth is not None:
+                    cfg.oauth_client.client_id = validated_oauth[0]
+                    cfg.oauth_client.client_secret = validated_oauth[1]
 
             updated_cfg, _ = mutate_config(
                 eng.config_path,
                 _apply_settings,
                 repo_root=eng.repo_root,
             )
+            if updated_cfg.oauth_client.client_secret:
+                self._local_server.web_logger.add_secret(updated_cfg.oauth_client.client_secret)
             return {
                 "proxy_url": updated_cfg.proxy_url,
                 "drive_root_folder": updated_cfg.drive_root_folder,
                 "drive_root_folder_id": updated_cfg.drive_root_folder_id,
                 "poll_interval_sec": updated_cfg.daemon.poll_interval_sec,
+                "custom_oauth_configured": updated_cfg.oauth_client.is_configured(),
             }
 
         raise _WebRequestError(404, "NOT_FOUND", f"Unknown API endpoint: {route}")
@@ -913,7 +1414,7 @@ def create_web_server(
     clean_host = _validate_loopback_host(host)
     clean_port = _validate_port(port)
 
-    resolved_repo = resolve_repo_root(Path(repo_root) if repo_root else None)
+    resolved_repo = _resolve_optional_repo_root(repo_root)
     resolved_data = resolve_data_dir(data_dir, repo_root=resolved_repo)
     resolved_cfg = resolve_config_path(
         config_path,
@@ -921,8 +1422,8 @@ def create_web_server(
         repo_root=resolved_repo,
     )
 
-    silent_stream = io.StringIO()
-    logger = StderrLogger(component="web", stream=silent_stream)
+    null_stream = _NullTextStream()
+    logger = StderrLogger(component="web", stream=null_stream)
     engine = HandoffEngine(
         config_path=resolved_cfg,
         data_dir=resolved_data,
@@ -950,6 +1451,8 @@ def run_web_server(
     data_dir: Path | str | None = None,
     config_path: Path | str | None = None,
     repo_root: Path | str | None = None,
+    out_stream: Any = None,
+    on_listening: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Start the local web console, optionally open browser, and stop cleanly on Ctrl+C."""
     server, _ = create_web_server(
@@ -964,10 +1467,14 @@ def run_web_server(
     url_host = f"[{clean_host}]" if ":" in clean_host else clean_host
     url = f"http://{url_host}:{actual_port}"
 
-    sys.stdout.write(
+    if callable(on_listening):
+        on_listening({"host": clean_host, "port": actual_port, "url": url})
+
+    stream = sys.stdout if out_stream is None else out_stream
+    stream.write(
         f"[WEB] Optional local console listening on {url} (Press Ctrl+C to stop)\n"
     )
-    sys.stdout.flush()
+    stream.flush()
 
     if open_browser:
         try:
@@ -990,7 +1497,7 @@ _CONSOLE_HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>acsync · Relay Telemetry Console</title>
+<title>acsync · 本地与网页 AI 代码接力台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231D4ED8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='12' r='3'/%3E%3Ccircle cx='18' cy='12' r='3'/%3E%3Cpath d='M9 12h6'/%3E%3Cpath d='M13 9l3 3-3 3'/%3E%3C/svg%3E">
 <style>
 :root {
@@ -2055,6 +2562,126 @@ button, input, select, textarea {
   }
 }
 
+.onboarding-card {
+  display: none;
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  border-radius: 8px;
+  padding: 16px 20px;
+  gap: 14px;
+  flex-direction: column;
+}
+
+.onboarding-card.visible {
+  display: flex;
+}
+
+.onboarding-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #1E3A8A;
+}
+
+.onboarding-desc {
+  margin: 0;
+  font-size: 13px;
+  color: #334155;
+  line-height: 1.55;
+}
+
+.onboarding-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.onboarding-proxy-input {
+  flex: 1 1 320px;
+  max-width: 440px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid #93C5FD;
+  border-radius: 6px;
+  background: #FFFFFF;
+  font-size: 13px;
+}
+
+.onboarding-hint {
+  display: none;
+  margin: 0;
+  font-size: 12.5px;
+  color: #1E40AF;
+}
+
+.onboarding-hint.visible {
+  display: block;
+}
+
+.onboarding-hint.warn {
+  color: var(--crimson);
+  font-weight: 600;
+}
+
+.compact-status-bar {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-line);
+  border-radius: 6px;
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.compact-status-left {
+  display: flex;
+  align-items: center;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  color: var(--ink-secondary);
+}
+
+.compact-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.compact-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.adv-oauth-details {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-line);
+}
+
+.adv-oauth-details > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  user-select: none;
+}
+
+.adv-oauth-body {
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: var(--bg-subtle);
+  border-radius: 6px;
+  border: 1px solid var(--border-line);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
@@ -2077,16 +2704,16 @@ button, input, select, textarea {
       <div class="brand-text">
         <div class="brand-title-row">
           <span class="brand-name">acsync</span>
-          <span class="brand-subtitle" id="hdr-title">本地接力控制台</span>
+          <span class="brand-subtitle" id="hdr-title">本地与网页 AI 代码接力台</span>
         </div>
-        <span class="brand-caption" id="hdr-caption">CLI 优先的 Git 胶囊云盘接力台 · 仅绑定本机回环地址</span>
+        <span class="brand-caption" id="hdr-caption">把本地代码打包存进谷歌网盘，让网页版 Gemini 接着写；改完拉回预览文件夹，满意再合并</span>
       </div>
     </div>
 
     <div class="masthead-actions">
-      <button type="button" class="btn" id="btn-dry-pull">预检远端回传</button>
-      <button type="button" class="btn btn-primary" id="btn-pull-all">拉取全部回传</button>
-      <button type="button" class="btn" id="btn-toggle-settings" aria-expanded="false">网络与目录设置</button>
+      <button type="button" class="btn" id="btn-dry-pull">查看网盘新修改</button>
+      <button type="button" class="btn btn-primary" id="btn-pull-all">拉回云端修改</button>
+      <button type="button" class="btn" id="btn-toggle-settings" aria-expanded="false">设置与高级选项</button>
       <div class="lang-switch" role="group" aria-label="Language toggle">
         <button type="button" class="lang-opt active" data-lang="zh" id="lang-zh">中文</button>
         <button type="button" class="lang-opt" data-lang="en" id="lang-en">EN</button>
@@ -2101,66 +2728,87 @@ button, input, select, textarea {
     <button type="button" class="notice-close" id="notice-close" aria-label="Close">×</button>
   </div>
 
-  <!-- Top Telemetry Strip -->
-  <section class="telemetry-strip" aria-label="System Telemetry">
-    <div class="telemetry-cell">
-      <div class="telemetry-top">
-        <span class="telemetry-label" id="lbl-token-cell">Google Drive OAuth 凭证</span>
-        <button type="button" class="btn btn-sm" id="btn-verify-token">验证凭证</button>
-      </div>
-      <div class="telemetry-main">
+  <!-- First-Time Friendly Sign-In Guide (Shown only before Google Drive is connected) -->
+  <section class="onboarding-card" id="onboarding-card" aria-labelledby="lbl-onboard-title">
+    <div>
+      <h2 class="onboarding-title" id="lbl-onboard-title">👋 第一步：连接你的主谷歌网盘（普通账号登录即可，无需申请任何开发者凭证）</h2>
+      <p class="onboarding-desc" id="lbl-onboard-desc">代码压缩包会通过你的谷歌网盘传给网页版 AI。如果电脑需要开代理才能打开谷歌，请先在下方填好代理地址（如 http://127.0.0.1:7890），再点右侧按钮在浏览器登录。</p>
+    </div>
+    <div class="onboarding-actions">
+      <input type="text" id="inp-onboard-proxy" class="onboarding-proxy-input mono" aria-label="上网代理地址" placeholder="本地代理地址（直连可留空，如 http://127.0.0.1:7890）">
+      <button type="button" class="btn btn-primary" id="btn-drive-login">在浏览器登录谷歌网盘</button>
+      <a class="btn btn-sm" id="lnk-open-auth-url" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none;">没弹出窗口？点此打开登录页</a>
+      <button type="button" class="btn btn-sm btn-danger-outline" id="btn-cancel-login" style="display:none;">取消等待</button>
+    </div>
+    <p class="onboarding-hint" id="txt-onboard-proxy-hint"></p>
+  </section>
+
+  <!-- Quiet 1-Line Status Summary Bar -->
+  <section class="compact-status-bar" id="compact-status-bar" aria-label="Connection Summary">
+    <div class="compact-status-left">
+      <span class="compact-status-pill">
         <span class="status-dot" id="dot-token"></span>
-        <span id="txt-token-state">读取中...</span>
-      </div>
-      <div class="telemetry-meta mono" id="txt-token-meta">—</div>
+        <span id="lbl-token-cell" style="display:none;">主谷歌网盘</span>
+        <span id="txt-token-state">正在读取状态...</span>
+      </span>
+      <span id="txt-token-meta" style="font-size:12px;"></span>
+      <span>· <span id="lbl-channel-cell">网盘文件夹</span>: <strong class="mono" id="txt-drive-root">antigravity-sync/</strong></span>
+      <span id="txt-channel-meta"></span>
+      <span>· <span id="lbl-daemon-cell">自动检查云端</span>: <span class="status-dot" id="dot-daemon" style="display:inline-block;vertical-align:middle;margin-right:4px;"></span><strong id="txt-daemon-state">未开启（手动拉回）</strong> <span id="txt-daemon-meta" style="font-size:12px;"></span></span>
     </div>
-
-    <div class="telemetry-cell">
-      <div class="telemetry-top">
-        <span class="telemetry-label" id="lbl-daemon-cell">可选后台自动拉取守护进程</span>
-        <button type="button" class="btn btn-sm" id="btn-daemon-toggle">启动守护</button>
-      </div>
-      <div class="telemetry-main">
-        <span class="status-dot" id="dot-daemon"></span>
-        <span id="txt-daemon-state">已停止 — 手动 CLI 模式</span>
-      </div>
-      <div class="telemetry-meta mono" id="txt-daemon-meta">—</div>
-    </div>
-
-    <div class="telemetry-cell">
-      <div class="telemetry-top">
-        <span class="telemetry-label" id="lbl-channel-cell">云盘根目录与网络通道</span>
-        <button type="button" class="btn btn-sm" id="btn-open-settings-inline">配置</button>
-      </div>
-      <div class="telemetry-main mono" id="txt-drive-root">antigravity-sync</div>
-      <div class="telemetry-meta mono" id="txt-channel-meta">—</div>
+    <div class="compact-status-actions">
+      <button type="button" class="btn btn-sm" id="btn-verify-token">测试网盘连接</button>
+      <button type="button" class="btn btn-sm" id="btn-daemon-toggle">开启自动检查</button>
+      <button type="button" class="btn btn-sm" id="btn-open-settings-inline">修改设置</button>
     </div>
   </section>
 
-  <!-- Collapsible Settings Panel -->
+  <!-- Collapsible Settings & Optional Advanced Features -->
   <section class="settings-drawer" id="settings-drawer">
     <div class="drawer-header">
-      <h2 class="drawer-title" id="lbl-settings-title">通道与轮询设置</h2>
-      <button type="button" class="btn btn-sm" id="btn-close-settings">收起</button>
+      <h2 class="drawer-title" id="lbl-settings-title">连接设置与可选高级项</h2>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" id="btn-relogin-drive">切换 / 重新登录谷歌网盘</button>
+        <button type="button" class="btn btn-sm btn-danger-outline" id="btn-cancel-relogin" style="display:none;">取消等待</button>
+        <button type="button" class="btn btn-sm" id="btn-close-settings">收起</button>
+      </div>
     </div>
     <form id="form-settings">
       <div class="form-grid-3">
         <div class="field">
-          <label for="inp-proxy-url" id="lbl-proxy-url">代理地址 (Proxy URL)</label>
-          <input type="text" id="inp-proxy-url" class="mono" placeholder="http://127.0.0.1:7890 / socks5://127.0.0.1:1080">
-          <span class="field-hint" id="hint-proxy">留空表示直连；仅支持 http / https / socks5 / socks5h。</span>
+          <label for="inp-proxy-url" id="lbl-proxy-url">上网代理地址（连不上谷歌时填写）</label>
+          <input type="text" id="inp-proxy-url" class="mono" placeholder="例如 http://127.0.0.1:7890（直连留空）">
+          <span class="field-hint" id="hint-proxy">如果平时开 Clash / v2rayN 访问谷歌，填本地代理地址；直连留空即可。</span>
         </div>
         <div class="field">
-          <label for="inp-drive-root" id="lbl-drive-root">Google Drive 根目录名</label>
+          <label for="inp-drive-root" id="lbl-drive-root">谷歌网盘里的存放文件夹名</label>
           <input type="text" id="inp-drive-root" class="mono" placeholder="antigravity-sync" required>
-          <span class="field-hint" id="hint-drive-root">主账号云盘下存放各项目胶囊的顶层文件夹名。</span>
+          <span class="field-hint" id="hint-drive-root">所有打包的代码都会整齐放在你网盘的这个文件夹下面。</span>
         </div>
         <div class="field">
-          <label for="inp-poll-interval" id="lbl-poll-interval">守护轮询间隔 (秒)</label>
-          <input type="number" id="inp-poll-interval" class="mono" min="5" max="86400" step="1" value="30" required>
-          <span class="field-hint" id="hint-poll-interval">仅在开启后台自动拉取守护进程时生效。</span>
+          <label for="inp-poll-interval" id="lbl-poll-interval">自动检查间隔（秒）</label>
+          <input type="number" id="inp-poll-interval" class="mono" min="1" max="86400" step="1" value="30" required>
+          <span class="field-hint" id="hint-poll-interval">仅在你开启「自动检查云端」时生效，每隔几秒看一次网盘有没有改好的包。</span>
         </div>
       </div>
+
+      <details class="adv-oauth-details" id="adv-oauth-details">
+        <summary id="lbl-adv-oauth-summary">可选进阶：自定义 Google Cloud OAuth 独立配额（99% 普通用户无需填写，保持留空即可）</summary>
+        <div class="adv-oauth-body">
+          <p class="field-hint" id="hint-adv-oauth" style="margin:0 0 10px;">默认直接点「登录谷歌网盘」即可正常使用，完全不需要申请开发者凭证！只有当你高频上传遇到公共通道限流时，才需要填写自己申请的桌面应用 Client ID 与 Client Secret。</p>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="inp-oauth-cid" id="lbl-oauth-cid">自定义 Client ID（选填）</label>
+              <input type="text" id="inp-oauth-cid" class="mono" placeholder="留空使用默认通道">
+            </div>
+            <div class="field">
+              <label for="inp-oauth-csec" id="lbl-oauth-csec">自定义 Client Secret（选填）</label>
+              <input type="password" id="inp-oauth-csec" class="mono" autocomplete="off" placeholder="留空不修改 / 与 Client ID 同时清空可恢复默认">
+            </div>
+          </div>
+        </div>
+      </details>
+
       <div class="drawer-footer">
         <span class="field-hint mono" id="txt-config-path"></span>
         <div style="display:flex; gap:8px;">
@@ -2173,11 +2821,11 @@ button, input, select, textarea {
 
   <!-- Main Workspace -->
   <div class="workspace-grid">
-    <!-- Left Column: Managed Projects & Baton Relay -->
+    <!-- Left Column: Local Projects -->
     <section class="panel" aria-labelledby="lbl-projects-heading">
       <div class="panel-header">
         <div class="panel-title-group">
-          <h2 class="panel-title" id="lbl-projects-heading">受管项目与接力棒调度</h2>
+          <h2 class="panel-title" id="lbl-projects-heading">我的代码项目</h2>
           <span class="count-pill" id="projects-count">0</span>
         </div>
         <button type="button" class="btn btn-primary" id="btn-toggle-add-project">+ 添加项目</button>
@@ -2188,29 +2836,29 @@ button, input, select, textarea {
           <form id="form-add-project">
             <div class="form-grid-2">
               <div class="field">
-                <label for="inp-proj-name" id="lbl-proj-name">项目标识名</label>
+                <label for="inp-proj-name" id="lbl-proj-name">给项目起个英文短名字（如 my-app）</label>
                 <input type="text" id="inp-proj-name" class="mono" placeholder="my-webapp" required>
               </div>
               <div class="field">
-                <label for="inp-proj-path" id="lbl-proj-path">本地目录绝对路径</label>
-                <input type="text" id="inp-proj-path" class="mono" placeholder="E:\\CODE_LEARN\\Projects\\my-webapp" required>
+                <label for="inp-proj-path" id="lbl-proj-path">项目在电脑上的文件夹路径</label>
+                <input type="text" id="inp-proj-path" class="mono" placeholder="/path/to/my-webapp" required>
               </div>
             </div>
             <div class="checkbox-row">
               <label class="check-label">
-                <span id="lbl-proj-trigger">触发方式:</span>
+                <span id="lbl-proj-trigger">上传时机:</span>
                 <select id="sel-proj-trigger" class="mini-select">
-                  <option value="manual" id="opt-trigger-manual">手动推送 (Manual)</option>
-                  <option value="post-commit" id="opt-trigger-hook">提交后自动推送 (Post-commit)</option>
+                  <option value="manual" id="opt-trigger-manual">手动点按钮上传（推荐）</option>
+                  <option value="post-commit" id="opt-trigger-hook">每次 git commit 后自动上传</option>
                 </select>
               </label>
               <label class="check-label">
                 <input type="checkbox" id="chk-proj-wip">
-                <span id="lbl-proj-wip">默认附带未提交改动 (WIP)</span>
+                <span id="lbl-proj-wip">顺便带上还没 git commit 的草稿修改</span>
               </label>
               <label class="check-label">
                 <input type="checkbox" id="chk-proj-all-branches">
-                <span id="lbl-proj-all">打包全部分支 (--all)</span>
+                <span id="lbl-proj-all">同时带上所有 Git 分支（默认只带当前分支）</span>
               </label>
               <div style="margin-left:auto; display:flex; gap:8px;">
                 <button type="button" class="btn btn-sm" id="btn-cancel-add-project">取消</button>
@@ -2224,27 +2872,27 @@ button, input, select, textarea {
       </div>
     </section>
 
-    <!-- Right Column: Sub-Account Whitelist -->
+    <!-- Right Column: Optional Sub-Account Sharing -->
     <aside class="panel" aria-labelledby="lbl-accounts-heading">
       <div class="panel-header">
         <div class="panel-title-group">
-          <h2 class="panel-title" id="lbl-accounts-heading">子账号白名单 (Google Drive 共享)</h2>
+          <h2 class="panel-title" id="lbl-accounts-heading">共享给其他谷歌小号（可选）</h2>
           <span class="count-pill" id="accounts-count">0</span>
         </div>
-        <button type="button" class="btn btn-sm" id="btn-sync-perms">同步云盘权限</button>
+        <button type="button" class="btn btn-sm" id="btn-sync-perms">更新共享权限</button>
       </div>
 
       <div class="panel-body">
         <form id="form-add-account" class="account-add-row">
-          <input type="email" id="inp-account-email" class="inline-input mono" placeholder="chrome-sub@gmail.com" required>
-          <button type="submit" class="btn btn-primary" id="btn-add-account">添加账号</button>
+          <input type="email" id="inp-account-email" class="inline-input mono" aria-label="其他谷歌小号邮箱" placeholder="其他谷歌小号邮箱（如 xxx@gmail.com）" required>
+          <button type="submit" class="btn btn-primary" id="btn-add-account">添加小号</button>
         </form>
 
         <div id="accounts-container"></div>
 
         <div class="cli-note-card" id="cli-note-box">
-          <strong id="lbl-cli-note-title">CLI 优先说明：</strong>
-          <span id="lbl-cli-note-body">本页面为可选本地辅助视图，所有操作均直接对应 <code>acsync push</code>、<code>acsync pull</code>、<code>acsync merge</code> 与 <code>config.json</code> 状态机。</span>
+          <strong id="lbl-cli-note-title">💡 安心保护机制：</strong>
+          <span id="lbl-cli-note-body">上传网盘前会自动扫描并拦截 <code>.env</code> 密码与私钥文件；从网盘拉回的修改永远先放在旁边的<strong>临时预览文件夹</strong>，等你检查满意点「合并」后才会合入原项目，绝不覆盖你正在写的代码。</span>
         </div>
       </div>
     </aside>
@@ -2287,227 +2935,291 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
 
   var I18N = {
     zh: {
-      hdrTitle: "本地接力控制台",
-      hdrCaption: "CLI 优先的 Git 胶囊云盘接力台 · 仅绑定本机回环地址",
-      dryPull: "预检远端回传",
-      pullAll: "拉取全部回传",
-      settingsBtn: "网络与目录设置",
-      tokenCell: "Google Drive OAuth 凭证",
-      verifyToken: "验证凭证",
-      tokenValid: "凭证有效",
-      tokenInvalid: "凭证异常 / 已过期",
-      tokenUnchecked: "未在线校验 (快速加载)",
-      checkedAt: "上次检测: ",
-      neverChecked: "点击「验证凭证」检测远端连通性",
-      daemonCell: "可选后台自动拉取守护进程",
-      daemonRunning: "运行中 PID ",
-      daemonStopped: "已停止 — 手动 CLI 模式",
-      daemonStart: "启动守护",
-      daemonStop: "停止守护",
-      pollEvery: "轮询间隔 ",
-      lastPoll: " · 最近拉取 ",
-      noPollYet: " · 尚未执行轮询",
-      channelCell: "云盘根目录与网络通道",
-      configureBtn: "配置",
-      proxyDirect: "代理: 直连",
-      proxySet: "代理: ",
-      orcaReady: " · Orca 已连接",
-      orcaGitFallback: " · Git 原生工作树",
-      settingsTitle: "通道与轮询设置",
+      hdrTitle: "本地与网页 AI 代码接力台",
+      hdrCaption: "把本地代码打包存进谷歌网盘，让网页版 Gemini 接着写；改完拉回预览文件夹，满意再合并",
+      dryPull: "查看网盘新修改",
+      pullAll: "拉回云端修改",
+      settingsBtn: "设置与高级选项",
+      onboardTitle: "👋 第一步：连接你的主谷歌网盘（普通账号登录即可，无需申请任何开发者凭证）",
+      onboardDesc: "代码压缩包会通过你的谷歌网盘传给网页版 AI。如果电脑需要开代理才能打开谷歌，请先在下方填好代理地址（如 http://127.0.0.1:7890），再点右侧按钮在浏览器登录。",
+      onboardProxyPlaceholder: "本地代理地址（直连可留空，如 http://127.0.0.1:7890）",
+      onboardProbingHint: "正在自动探测网络：优先尝试直连谷歌，连不上再自动检测系统代理...",
+      onboardDirectOkHint: "✓ 已自动探测：当前网络可直接连接谷歌（无需填写代理），直接点右侧登录即可。",
+      onboardAutoProxyHint: "✓ 直连谷歌不通，已自动探测并填入可用系统代理（{proxy}）。",
+      onboardProxyRequiredHint: "⚠️ 当前网络无法直连谷歌，且未检测到可用系统代理——必须先填写可用的本地代理地址（如 http://127.0.0.1:7890）才能登录！",
+      driveLoginBtn: "在浏览器登录谷歌网盘",
+      driveProbingNetwork: "正在探测谷歌网络连通性...",
+      driveInstallingRclone: "正在准备网盘传输组件...",
+      driveLoggingIn: "请在弹出的浏览器完成登录...",
+      driveVerifying: "已收到授权，正在连接谷歌验证...",
+      openAuthUrlBtn: "没弹出窗口？点此打开登录页",
+      cancelLoginBtn: "取消等待",
+      loginCancelledToast: "已取消等待，核对代理地址后可重新点击登录",
+      reloginBtn: "切换 / 重新登录谷歌网盘",
+      tokenCell: "主谷歌网盘",
+      verifyToken: "测试网盘连接",
+      tokenNotSetup: "尚未登录谷歌网盘",
+      tokenNotSetupHint: "（请在上方引导框点击登录）",
+      tokenValid: "主谷歌网盘已连接",
+      tokenInvalid: "网盘登录已过期，请重新登录",
+      tokenUnchecked: "主谷歌网盘已绑定",
+      checkedAt: "上次检测 ",
+      neverChecked: "",
+      daemonCell: "自动检查云端",
+      daemonRunning: "已开启（后台自动拉回）",
+      daemonStopped: "未开启（手动点上方拉回）",
+      daemonStart: "开启自动检查",
+      daemonStop: "关闭自动检查",
+      pollEvery: "每 ",
+      lastPoll: " · 上次检查 ",
+      noPollYet: "",
+      channelCell: "网盘文件夹",
+      configureBtn: "修改设置",
+      proxyDirect: "· 网络: 直连",
+      proxySet: "· 代理: ",
+      orcaReady: " · Orca 工作树联动",
+      orcaGitFallback: "",
+      settingsTitle: "连接设置与可选高级项",
       collapseBtn: "收起",
-      proxyLabel: "代理地址 (Proxy URL)",
-      proxyHint: "留空表示直连；仅支持 http / https / socks5 / socks5h。",
-      driveRootLabel: "Google Drive 根目录名",
-      driveRootHint: "主账号云盘下存放各项目胶囊的顶层文件夹名。",
-      pollIntervalLabel: "守护轮询间隔 (秒)",
-      pollIntervalHint: "仅在开启后台自动拉取守护进程时生效。",
+      proxyLabel: "上网代理地址（连不上谷歌时填写）",
+      proxyHint: "如果平时开 Clash / v2rayN 访问谷歌，填本地代理地址（如 http://127.0.0.1:7890）；直连留空即可。",
+      driveRootLabel: "谷歌网盘里的存放文件夹名",
+      driveRootHint: "所有打包的代码都会整齐放在你网盘的这个文件夹下面。",
+      pollIntervalLabel: "自动检查间隔（秒）",
+      pollIntervalHint: "仅在你开启「自动检查云端」时生效，每隔多少秒去网盘看一次有没有新修改。",
+      advOauthSummary: "可选进阶：自定义 Google Cloud OAuth 独立配额（99% 普通用户无需填写，保持留空即可）",
+      advOauthHint: "默认直接点「登录谷歌网盘」即可正常使用，完全不需要申请开发者凭证！只有当你高频上传遇到公共通道限流时，才需要填自己申请的桌面端 Client ID 与 Client Secret。",
+      oauthCidLabel: "自定义 Client ID（选填）",
+      oauthCsecLabel: "自定义 Client Secret（选填）",
       clearProxy: "清空代理",
       saveSettings: "保存设置",
-      projectsHeading: "受管项目与接力棒调度",
+      projectsHeading: "我的代码项目",
       addProjectBtn: "+ 添加项目",
-      projNameLabel: "项目标识名",
-      projPathLabel: "本地目录绝对路径",
-      projTriggerLabel: "触发方式:",
-      triggerManual: "手动推送 (Manual)",
-      triggerHook: "提交后自动推送 (Post-commit)",
-      projWipLabel: "默认附带未提交改动 (WIP)",
-      projAllLabel: "打包全部分支 (--all)",
+      projNameLabel: "给项目起个英文短名字（如 my-app）",
+      projPathLabel: "项目在电脑上的文件夹路径",
+      projPathPlaceholder: "~/code/my-webapp 或 D:\\\\code\\\\my-webapp",
+      accountEmailAria: "其他谷歌小号邮箱",
+      accountEmailPlaceholder: "其他谷歌小号邮箱（如 xxx@gmail.com）",
+      projTriggerLabel: "上传时机:",
+      triggerManual: "手动点按钮上传（推荐）",
+      triggerHook: "每次 git commit 后自动上传",
+      projWipLabel: "顺便带上还没 git commit 的草稿修改",
+      projAllLabel: "同时带上所有 Git 分支（默认只带当前分支）",
       cancelBtn: "取消",
       confirmAddProj: "确认添加",
-      accountsHeading: "子账号白名单 (Google Drive 共享)",
-      syncPermsBtn: "同步云盘权限",
-      addAccountBtn: "添加账号",
-      cliNoteTitle: "CLI 优先说明：",
-      cliNoteBody: "本页面为可选本地辅助视图，所有操作均直接对应 <code>acsync push</code>、<code>acsync pull</code>、<code>acsync merge</code> 与 <code>config.json</code> 状态机。",
-      lease_local_active: "本地持有",
-      lease_cloud_in_progress: "云端接力中",
-      lease_pending_review: "待验收合并",
-      lease_diverged: "双端分叉",
-      tagGit: "Git 仓库",
-      tagSnapshot: "目录快照",
-      tagHook: "Post-commit 钩子已装",
-      tagDisabled: "已停用",
-      lblEnabled: "启用接力",
-      lblTriggerShort: "触发:",
-      lblDefaultWip: "默认含 WIP",
-      lblAllBranches: "全分支",
-      optManualShort: "手动",
-      optHookShort: "提交后自动",
-      pathPrefix: "路径:",
-      lastPushPrefix: "最近推送:",
-      noPushYet: "尚未推送胶囊",
-      notePlaceholder: "交接备注 (可选，写入 HANDOFF.md 与提示词)...",
-      pushWipCheck: "本次含 WIP",
-      pushBtn: "推送胶囊",
-      pullBtn: "拉取回传",
-      promptBtn: "复制网页端提示词",
+      accountsHeading: "共享给其他谷歌小号（可选）",
+      syncPermsBtn: "更新共享权限",
+      addAccountBtn: "添加小号",
+      cliNoteTitle: "💡 安心保护机制：",
+      cliNoteBody: "上传网盘前会自动扫描并拦截 <code>.env</code> 密码与私钥文件；从网盘拉回的修改永远先放在旁边的<strong>临时预览文件夹</strong>，等你检查满意点「合并」后才会合入原项目，绝不覆盖你正在写的代码。",
+      lease_local_active: "① 在本地写代码",
+      lease_cloud_in_progress: "② 已发给网页 AI 改",
+      lease_pending_review: "③ 云端改好了，待检查合并",
+      lease_diverged: "⚠️ 两边同时改过（先处理下方修改）",
+      tagGit: "Git 项目",
+      tagSnapshot: "普通文件夹",
+      tagHook: "commit 自动上传已开",
+      tagDisabled: "已暂停",
+      lblEnabled: "启用该项目",
+      lblTriggerShort: "上传:",
+      lblDefaultWip: "默认带未提交草稿",
+      lblAllBranches: "带上全部分支",
+      optManualShort: "手动点按钮",
+      optHookShort: "commit 后自动",
+      pathPrefix: "本地文件夹:",
+      lastPushPrefix: "上次发到网盘:",
+      noPushYet: "还没发过代码包",
+      notePlaceholder: "写一句给网页 AI 的任务交代（例如：帮我修复登录按钮报错）...",
+      pushWipCheck: "带上未保存草稿",
+      pushBtn: "打包发到网盘",
+      pullBtn: "拉回云端修改",
+      promptBtn: "复制 AI 提示词",
       removeBtn: "移除",
       confirmRemoveBtn: "确认移除",
-      divergedNotice: "检测到本地分支在推送后又有新提交，云端回传已安全隔离在下方独立工作树中。请先审阅合并或清理工作树后再推送新一轮胶囊。",
-      pendingWtHeader: "待验收回传工作树",
-      filesChanged: " 个文件变更",
-      targetBranchPlaceholder: "目标分支 (默认原分支)",
-      cleanupAfterMerge: "合并后清理工作树",
-      mergeBtn: "合并变更",
-      cleanupWtBtn: "丢弃并清理",
-      emptyProjectsTitle: "尚未注册受管项目",
-      emptyProjectsDesc: "添加一个本地 Git 仓库或文件夹，即可一键打包安全胶囊上传至 Google Drive，并生成供多账号 Chrome / Web Gemini 接力的提示词。",
+      divergedNotice: "你在把代码发给网页 AI 后，本地也有了新提交。不用担心！云端改好的代码已经安全放在下方的独立预览文件夹里，请先检查并点「确认无误，合并回原项目」或「直接丢弃」。",
+      pendingWtHeader: "云端改好的代码（存放在独立预览文件夹，原项目未受影响）",
+      filesChanged: " 个文件有改动",
+      targetBranchPlaceholder: "合并到哪个分支（默认原分支）",
+      cleanupAfterMerge: "合并后顺手删掉临时预览文件夹",
+      mergeBtn: "确认无误，合并回原项目",
+      cleanupWtBtn: "不满意，直接丢弃",
+      emptyProjectsTitle: "还没有添加项目",
+      emptyProjectsDesc: "把电脑上正在写的代码文件夹加进来：点一下「打包发到网盘」就会自动避开密码文件上传代码，并生成一段现成提示词——粘进网页版 Gemini 就能接着帮你写代码。",
       emptyProjectsCta: "+ 添加第一个项目",
-      emptyAccountsTitle: "暂无授权子账号",
-      emptyAccountsDesc: "添加 Chrome / Gemini 子账号的 Gmail 地址并点击「同步云盘权限」，即可将该账号设为云盘项目目录协作者 (writer)。",
-      syncedPrefix: "已同步权限 · ",
-      unsyncedAccount: "待同步云盘权限",
-      modalTitle: "网页端 AI 接力提示词",
+      emptyAccountsTitle: "网页版 Gemini 用同一个谷歌号？那这里不用填！",
+      emptyAccountsDesc: "只有当你在 Chrome 分身里切换别的谷歌小号用 Gemini 时，才需要把小号邮箱加进来并点「更新共享权限」，让小号也能直接读写网盘里的代码包（不会发骚扰邮件）。",
+      syncedPrefix: "已开通共享 · ",
+      unsyncedAccount: "点右上角「更新共享权限」生效",
+      modalTitle: "复制这段话发给网页版 AI（如 Gemini）",
       closeBtn: "关闭",
       doneBtn: "完成",
-      modalNoteLabel: "交接备注 (修改后可刷新提示词)",
-      modalNotePlaceholder: "例如：请修复登录超时并补充单元测试",
-      refreshPromptBtn: "刷新内容",
+      modalNoteLabel: "给网页 AI 的任务要求（修改后点右侧更新）",
+      modalNotePlaceholder: "例如：请修复登录超时问题并补充单元测试",
+      refreshPromptBtn: "更新提示词",
       copyPromptBtn: "一键复制提示词",
-      copiedToast: "已复制网页端 AI 接力提示词到剪贴板",
-      savedSettingsToast: "设置已保存到 config.json",
-      pushSuccessToast: "胶囊已推送至 Google Drive，请复制接力提示词",
-      pullDoneToast: "拉取完成: 新增落地工作树 ",
-      dryPullToast: "远端预检完成: 待拉取回传包数量 ",
-      mergeDoneToast: "工作树已成功合并至分支 ",
-      cleanupDoneToast: "待审工作树已清理",
-      syncPermsToast: "Google Drive 目录共享权限同步完成"
+      copiedToast: "已复制提示词！去网页版 Gemini（开启 Google Drive 扩展）直接粘贴即可",
+      savedSettingsToast: "设置已保存",
+      loginSuccessToast: "谷歌网盘登录成功！现在可以添加项目并发往网盘了",
+      pushSuccessToast: "代码包已上传到谷歌网盘！请复制弹窗里的提示词发给网页 AI",
+      pullDoneToast: "拉回完成！新增待检查预览文件夹数: ",
+      dryPullToast: "检查完成！网盘里待拉回的新修改包数量: ",
+      mergeDoneToast: "已成功合并回分支: ",
+      cleanupDoneToast: "已丢弃并清理临时预览文件夹",
+      syncPermsToast: "谷歌小号网盘共享权限已更新"
     },
     en: {
-      hdrTitle: "Local Relay Console",
-      hdrCaption: "CLI-first Git capsule relay via Google Drive · Loopback-only binding",
-      dryPull: "Dry-Run Check",
-      pullAll: "Pull All Returns",
-      settingsBtn: "Settings",
-      tokenCell: "Google Drive OAuth Token",
-      verifyToken: "Verify Token",
-      tokenValid: "Token Valid",
-      tokenInvalid: "Token Invalid / Expired",
-      tokenUnchecked: "Unchecked (Fast Load)",
-      checkedAt: "Checked: ",
-      neverChecked: "Click Verify Token to probe Drive OAuth health",
-      daemonCell: "Optional Auto-Pull Background Daemon",
-      daemonRunning: "Running PID ",
-      daemonStopped: "Stopped — Manual CLI Mode",
-      daemonStart: "Start",
-      daemonStop: "Stop",
+      hdrTitle: "Local ↔ Web AI Code Relay",
+      hdrCaption: "Send local code safely to Google Drive for Web Gemini, then preview cloud edits before merging",
+      dryPull: "Check Cloud Updates",
+      pullAll: "Pull Cloud Edits",
+      settingsBtn: "Settings & Advanced",
+      onboardTitle: "👋 Step 1: Sign in to your main Google Drive (ordinary Google sign-in — no developer OAuth keys needed)",
+      onboardDesc: "Code packages are relayed through your Google Drive. If you use a local proxy to reach Google, enter it below first, then click Sign In.",
+      onboardProxyPlaceholder: "Optional proxy URL (e.g. http://127.0.0.1:7890)",
+      onboardProbingHint: "Checking connectivity: trying direct connection first, then system proxy...",
+      onboardDirectOkHint: "✓ Direct connection to Google works — no proxy needed.",
+      onboardAutoProxyHint: "✓ Direct connection unreachable; auto-detected working system proxy ({proxy}).",
+      onboardProxyRequiredHint: "⚠️ Cannot reach Google directly and no working system proxy found — you must enter a local proxy URL above.",
+      driveLoginBtn: "Sign in to Google Drive in Browser",
+      driveProbingNetwork: "Checking Google connectivity...",
+      driveInstallingRclone: "Preparing Drive transfer helper...",
+      driveLoggingIn: "Complete sign-in in your browser...",
+      driveVerifying: "Authorization received, verifying Drive...",
+      openAuthUrlBtn: "Open Sign-In Page Manually",
+      cancelLoginBtn: "Cancel",
+      loginCancelledToast: "Sign-in cancelled. Check your proxy URL and try again.",
+      reloginBtn: "Switch / Re-sign in Google Drive",
+      tokenCell: "Google Drive",
+      verifyToken: "Test Connection",
+      tokenNotSetup: "Google Drive not signed in yet",
+      tokenNotSetupHint: "(Use the sign-in button above)",
+      tokenValid: "Google Drive connected",
+      tokenInvalid: "Google Drive session expired — please sign in again",
+      tokenUnchecked: "Google Drive linked",
+      checkedAt: "Checked ",
+      neverChecked: "",
+      daemonCell: "Auto-check cloud",
+      daemonRunning: "On (auto-pulling in background)",
+      daemonStopped: "Off (manual pull)",
+      daemonStart: "Turn On Auto-Check",
+      daemonStop: "Turn Off Auto-Check",
       pollEvery: "Every ",
-      lastPoll: " · Last poll ",
-      noPollYet: " · No poll recorded yet",
-      channelCell: "Drive Root & Network Channel",
-      configureBtn: "Configure",
-      proxyDirect: "Proxy: Direct",
-      proxySet: "Proxy: ",
-      orcaReady: " · Orca Connected",
-      orcaGitFallback: " · Native Git Worktrees",
-      settingsTitle: "Network & Polling Settings",
+      lastPoll: " · Last check ",
+      noPollYet: "",
+      channelCell: "Drive folder",
+      configureBtn: "Settings",
+      proxyDirect: "· Network: Direct",
+      proxySet: "· Proxy: ",
+      orcaReady: " · Orca linked",
+      orcaGitFallback: "",
+      settingsTitle: "Connection & Optional Advanced Settings",
       collapseBtn: "Close",
-      proxyLabel: "Proxy URL",
-      proxyHint: "Leave blank for direct connection; supports http / https / socks5 / socks5h.",
-      driveRootLabel: "Drive Root Folder",
-      driveRootHint: "Top-level folder in master Google Drive storing project capsules.",
-      pollIntervalLabel: "Poll Interval (sec)",
-      pollIntervalHint: "Applies when the optional background auto-pull daemon is running.",
+      proxyLabel: "Proxy URL (only if needed to reach Google)",
+      proxyHint: "Leave blank for direct connection; supports http / https / socks5.",
+      driveRootLabel: "Google Drive Folder Name",
+      driveRootHint: "Folder in your Google Drive where code packages are stored.",
+      pollIntervalLabel: "Auto-Check Interval (sec)",
+      pollIntervalHint: "How often to check Google Drive when Auto-Check is turned on.",
+      advOauthSummary: "Optional Advanced: Custom Google Cloud OAuth Quota (not needed for normal use — leave blank)",
+      advOauthHint: "Normal sign-in works out of the box without developer keys. Only fill this if you hit shared per-minute API quota limits and created your own Desktop OAuth client.",
+      oauthCidLabel: "Custom Client ID (Optional)",
+      oauthCsecLabel: "Custom Client Secret (Optional)",
       clearProxy: "Clear Proxy",
       saveSettings: "Save Settings",
-      projectsHeading: "Managed Projects & Baton Relay",
+      projectsHeading: "My Code Projects",
       addProjectBtn: "+ Add Project",
-      projNameLabel: "Project Name",
-      projPathLabel: "Local Absolute Path",
-      projTriggerLabel: "Trigger:",
-      triggerManual: "Manual Push",
-      triggerHook: "Auto Post-commit Hook",
-      projWipLabel: "Include WIP by default",
-      projAllLabel: "Bundle all branches (--all)",
+      projNameLabel: "Short Project Nickname (e.g. my-app)",
+      projPathLabel: "Project Folder Path on Your Computer",
+      projPathPlaceholder: "/path/to/my-webapp",
+      accountEmailAria: "Extra Google account email",
+      accountEmailPlaceholder: "Extra Chrome Gmail (e.g. worker@gmail.com)",
+      projTriggerLabel: "When to upload:",
+      triggerManual: "When I click Upload (Recommended)",
+      triggerHook: "Automatically after every git commit",
+      projWipLabel: "Also include uncommitted draft edits",
+      projAllLabel: "Include all Git branches (default: current branch only)",
       cancelBtn: "Cancel",
       confirmAddProj: "Add Project",
-      accountsHeading: "Sub-Account Whitelist (Google Drive Sharing)",
-      syncPermsBtn: "Sync Drive Permissions",
-      addAccountBtn: "Add Email",
-      cliNoteTitle: "CLI-First Architecture:",
-      cliNoteBody: "This local console is an optional companion over <code>acsync push</code>, <code>acsync pull</code>, <code>acsync merge</code>, and <code>config.json</code>.",
-      lease_local_active: "Local Active",
-      lease_cloud_in_progress: "Cloud In Progress",
-      lease_pending_review: "Pending Review",
-      lease_diverged: "Diverged",
+      accountsHeading: "Share with Extra Google Accounts (Optional)",
+      syncPermsBtn: "Update Sharing",
+      addAccountBtn: "Add Account",
+      cliNoteTitle: "💡 Built-in Safety:",
+      cliNoteBody: "<code>.env</code> secrets and private keys are blocked before upload; cloud edits always land in a separate <strong>preview folder</strong> first so your working files are never overwritten.",
+      lease_local_active: "① Coding locally",
+      lease_cloud_in_progress: "② Sent to Web AI",
+      lease_pending_review: "③ Cloud edits ready to review",
+      lease_diverged: "⚠️ Edited on both sides (review below)",
       tagGit: "Git Repo",
-      tagSnapshot: "Snapshot",
-      tagHook: "Post-commit Hook",
-      tagDisabled: "Disabled",
-      lblEnabled: "Enabled",
-      lblTriggerShort: "Trigger:",
-      lblDefaultWip: "Default WIP",
-      lblAllBranches: "All Branches",
-      optManualShort: "Manual",
-      optHookShort: "Post-commit",
-      pathPrefix: "Path:",
-      lastPushPrefix: "Last push:",
-      noPushYet: "No capsule pushed yet",
-      notePlaceholder: "Handoff note for Web AI (optional)...",
-      pushWipCheck: "Include WIP",
-      pushBtn: "Push Capsule",
-      pullBtn: "Pull Returns",
-      promptBtn: "Copy Web AI Prompt",
+      tagSnapshot: "Plain Folder",
+      tagHook: "Auto-upload on commit",
+      tagDisabled: "Paused",
+      lblEnabled: "Active",
+      lblTriggerShort: "Upload:",
+      lblDefaultWip: "Include drafts by default",
+      lblAllBranches: "All branches",
+      optManualShort: "Manual click",
+      optHookShort: "On git commit",
+      pathPrefix: "Folder:",
+      lastPushPrefix: "Last sent:",
+      noPushYet: "Not uploaded yet",
+      notePlaceholder: "Tell Web AI what to build or fix (optional)...",
+      pushWipCheck: "Include unsaved drafts",
+      pushBtn: "Send to Google Drive",
+      pullBtn: "Pull Cloud Edits",
+      promptBtn: "Copy AI Prompt",
       removeBtn: "Remove",
       confirmRemoveBtn: "Confirm Remove",
-      divergedNotice: "Local branch advanced after the last push. Cloud return changes are safely isolated in the worktree below — merge or clean up before pushing a new capsule.",
-      pendingWtHeader: "Pending Return Worktrees",
+      divergedNotice: "Both your local branch and cloud AI made new commits. Cloud edits are safely isolated in the preview folder below — review and merge or discard first.",
+      pendingWtHeader: "Cloud Edits Ready for Review (isolated preview folder — original files untouched)",
       filesChanged: " files changed",
       targetBranchPlaceholder: "Target branch (auto)",
-      cleanupAfterMerge: "Cleanup after merge",
-      mergeBtn: "Merge",
-      cleanupWtBtn: "Cleanup",
-      emptyProjectsTitle: "No managed projects yet",
-      emptyProjectsDesc: "Register a local Git repository or folder to push sanitized capsules to Google Drive and copy Web AI relay prompts.",
+      cleanupAfterMerge: "Delete temporary preview folder after merge",
+      mergeBtn: "Looks Good — Merge into Project",
+      cleanupWtBtn: "Discard Edits",
+      emptyProjectsTitle: "No projects added yet",
+      emptyProjectsDesc: "Add a code folder from your computer, click Send to Google Drive, and paste the generated prompt into Web Gemini to continue coding in the cloud.",
       emptyProjectsCta: "+ Add First Project",
-      emptyAccountsTitle: "No authorized sub-accounts",
-      emptyAccountsDesc: "Add Chrome / Gemini Gmail addresses and click Sync Drive Permissions to grant Drive writer access.",
-      syncedPrefix: "Synced · ",
-      unsyncedAccount: "Pending permission sync",
-      modalTitle: "Web AI Relay Prompt",
+      emptyAccountsTitle: "Using the same Google account in Gemini? Skip this!",
+      emptyAccountsDesc: "Only add emails here if you switch between extra Chrome Google accounts in Web Gemini and want to share the Drive folder with them silently.",
+      syncedPrefix: "Shared · ",
+      unsyncedAccount: "Click Update Sharing to apply",
+      modalTitle: "Copy & Paste This Prompt into Web AI (Gemini)",
       closeBtn: "Close",
       doneBtn: "Done",
-      modalNoteLabel: "Handoff note (edit & refresh prompt)",
+      modalNoteLabel: "Task instructions for Web AI (edit & click Update)",
       modalNotePlaceholder: "e.g., Fix login timeout and add unit tests",
-      refreshPromptBtn: "Refresh",
+      refreshPromptBtn: "Update Prompt",
       copyPromptBtn: "Copy Prompt",
-      copiedToast: "Copied Web AI relay prompt to clipboard",
-      savedSettingsToast: "Settings saved to config.json",
-      pushSuccessToast: "Capsule pushed to Google Drive — prompt ready to copy",
-      pullDoneToast: "Pull complete: landed worktrees: ",
-      dryPullToast: "Dry-run complete: pending return archives: ",
-      mergeDoneToast: "Merged return worktree into ",
-      cleanupDoneToast: "Cleaned up pending return worktree",
-      syncPermsToast: "Synced Google Drive folder permissions"
+      copiedToast: "Prompt copied! Paste it into Web Gemini (with Google Drive enabled)",
+      savedSettingsToast: "Settings saved",
+      loginSuccessToast: "Google Drive connected! You can now add a project and send it to Drive",
+      pushSuccessToast: "Uploaded to Google Drive! Copy the prompt to continue in Web AI",
+      pullDoneToast: "Pull complete! Preview folders ready: ",
+      dryPullToast: "Check complete! Pending cloud packages on Drive: ",
+      mergeDoneToast: "Merged cleanly into branch: ",
+      cleanupDoneToast: "Discarded temporary preview folder",
+      syncPermsToast: "Updated Google Drive sharing permissions"
     }
   };
 
+  var detectedLang = (
+    typeof navigator !== "undefined" &&
+    typeof navigator.language === "string" &&
+    navigator.language.toLowerCase().indexOf("zh") === 0
+  ) ? "zh" : "en";
+
   var state = {
-    lang: "zh",
+    lang: detectedLang,
     status: null,
     confirmRemoveProject: "",
     modalProject: "",
-    noteDrafts: {}
+    noteDrafts: {},
+    prefilledOnboardProxy: false,
+    userEditedOnboardProxy: false,
+    networkProbeState: null,
+    networkProbeStarted: false,
+    authPollTimer: null,
+    awaitingLoginJobId: 0
   };
 
   try {
@@ -2588,6 +3300,7 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
 
   function applyStaticTranslations() {
     document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+    document.title = "acsync · " + t("hdrTitle");
     document.getElementById("lang-zh").classList.toggle("active", state.lang === "zh");
     document.getElementById("lang-en").classList.toggle("active", state.lang === "en");
 
@@ -2596,6 +3309,18 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
     document.getElementById("btn-dry-pull").textContent = t("dryPull");
     document.getElementById("btn-pull-all").textContent = t("pullAll");
     document.getElementById("btn-toggle-settings").textContent = t("settingsBtn");
+
+    document.getElementById("lbl-onboard-title").textContent = t("onboardTitle");
+    document.getElementById("lbl-onboard-desc").textContent = t("onboardDesc");
+    document.getElementById("inp-onboard-proxy").placeholder = t("onboardProxyPlaceholder");
+    document.getElementById("lnk-open-auth-url").textContent = t("openAuthUrlBtn");
+    document.getElementById("btn-cancel-login").textContent = t("cancelLoginBtn");
+    document.getElementById("btn-cancel-relogin").textContent = t("cancelLoginBtn");
+    var authRunning = Boolean(state.status && state.status.auth_job && state.status.auth_job.running);
+    if (!authRunning) {
+      document.getElementById("btn-drive-login").textContent = t("driveLoginBtn");
+      document.getElementById("btn-relogin-drive").textContent = t("reloginBtn");
+    }
 
     document.getElementById("lbl-token-cell").textContent = t("tokenCell");
     document.getElementById("btn-verify-token").textContent = t("verifyToken");
@@ -2611,6 +3336,10 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
     document.getElementById("hint-drive-root").textContent = t("driveRootHint");
     document.getElementById("lbl-poll-interval").textContent = t("pollIntervalLabel");
     document.getElementById("hint-poll-interval").textContent = t("pollIntervalHint");
+    document.getElementById("lbl-adv-oauth-summary").textContent = t("advOauthSummary");
+    document.getElementById("hint-adv-oauth").textContent = t("advOauthHint");
+    document.getElementById("lbl-oauth-cid").textContent = t("oauthCidLabel");
+    document.getElementById("lbl-oauth-csec").textContent = t("oauthCsecLabel");
     document.getElementById("btn-clear-proxy").textContent = t("clearProxy");
     document.getElementById("btn-save-settings").textContent = t("saveSettings");
 
@@ -2618,6 +3347,9 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
     document.getElementById("btn-toggle-add-project").textContent = t("addProjectBtn");
     document.getElementById("lbl-proj-name").textContent = t("projNameLabel");
     document.getElementById("lbl-proj-path").textContent = t("projPathLabel");
+    document.getElementById("inp-proj-path").placeholder = t("projPathPlaceholder");
+    document.getElementById("inp-account-email").setAttribute("aria-label", t("accountEmailAria"));
+    document.getElementById("inp-account-email").placeholder = t("accountEmailPlaceholder");
     document.getElementById("lbl-proj-trigger").textContent = t("projTriggerLabel");
     document.getElementById("opt-trigger-manual").textContent = t("triggerManual");
     document.getElementById("opt-trigger-hook").textContent = t("triggerHook");
@@ -2640,25 +3372,172 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
     document.getElementById("btn-refresh-prompt").textContent = t("refreshPromptBtn");
     document.getElementById("btn-copy-prompt").textContent = t("copyPromptBtn");
   }
+  var applyI18n = applyStaticTranslations;
+
+  function updateOnboardProxyHint(s) {
+    var hintEl = document.getElementById("txt-onboard-proxy-hint");
+    var onboardProxy = document.getElementById("inp-onboard-proxy");
+    hintEl.classList.remove("warn");
+    var probe = state.networkProbeState;
+    if (!probe) {
+      if (state.networkProbeStarted && !(s && s.proxy_url)) {
+        hintEl.textContent = t("onboardProbingHint");
+        hintEl.classList.add("visible");
+      } else {
+        hintEl.textContent = "";
+        hintEl.classList.remove("visible");
+      }
+      return;
+    }
+    if (probe.mode === "direct" && !onboardProxy.value.trim()) {
+      hintEl.textContent = t("onboardDirectOkHint");
+      hintEl.classList.add("visible");
+    } else if (probe.mode === "system_proxy" && probe.proxy_url && onboardProxy.value.trim() === probe.proxy_url) {
+      hintEl.textContent = t("onboardAutoProxyHint").replace("{proxy}", probe.proxy_url);
+      hintEl.classList.add("visible");
+    } else if (!probe.reachable && !state.userEditedOnboardProxy) {
+      hintEl.textContent = probe.message || t("onboardProxyRequiredHint");
+      hintEl.classList.add("visible", "warn");
+    } else {
+      hintEl.textContent = "";
+      hintEl.classList.remove("visible");
+    }
+  }
+
+  async function runOnboardingNetworkProbe() {
+    if (state.networkProbeStarted) return;
+    state.networkProbeStarted = true;
+    updateOnboardProxyHint(state.status);
+    try {
+      var probe = await apiGet("/api/network/probe");
+      state.networkProbeState = probe;
+      var onboardProxy = document.getElementById("inp-onboard-proxy");
+      if (!state.userEditedOnboardProxy) {
+        if (probe.mode === "direct") {
+          onboardProxy.value = "";
+        } else if (probe.mode === "system_proxy" && probe.proxy_url) {
+          onboardProxy.value = probe.proxy_url;
+        }
+      }
+      updateOnboardProxyHint(state.status);
+    } catch (_err) {
+      state.networkProbeStarted = false;
+    }
+  }
+
+  function authPhaseLabel(phase) {
+    if (phase === "probing_network") return t("driveProbingNetwork");
+    if (phase === "installing_rclone") return t("driveInstallingRclone");
+    if (phase === "verifying") return t("driveVerifying");
+    return t("driveLoggingIn");
+  }
+
+  function stopAuthPolling() {
+    if (state.authPollTimer) {
+      window.clearInterval(state.authPollTimer);
+      state.authPollTimer = null;
+    }
+  }
+
+  function ensureAuthPolling() {
+    if (state.authPollTimer) return;
+    state.authPollTimer = window.setInterval(function () {
+      refreshStatus(false);
+    }, 1000);
+  }
 
   function renderTelemetry(s) {
     var th = s.token_health || {};
+    var credsReady = Boolean(s.credentials_configured) || Boolean(th.valid);
+    var onboardCard = document.getElementById("onboarding-card");
+    var compactBar = document.getElementById("compact-status-bar");
+    var onboardProxy = document.getElementById("inp-onboard-proxy");
+
+    onboardCard.classList.toggle("visible", !credsReady);
+    compactBar.style.display = credsReady ? "flex" : "none";
+    if (!credsReady && !state.prefilledOnboardProxy) {
+      state.prefilledOnboardProxy = true;
+      if (s.proxy_url && !onboardProxy.value) {
+        onboardProxy.value = s.proxy_url;
+      }
+      if (!s.proxy_url) {
+        runOnboardingNetworkProbe();
+      }
+    } else if (!credsReady && document.activeElement !== onboardProxy && !onboardProxy.value && s.proxy_url && !state.userEditedOnboardProxy) {
+      onboardProxy.value = s.proxy_url;
+    }
+    updateOnboardProxyHint(s);
+
+    var aj = s.auth_job || {};
+    var btnLogin = document.getElementById("btn-drive-login");
+    var btnRelogin = document.getElementById("btn-relogin-drive");
+    var btnCancelLogin = document.getElementById("btn-cancel-login");
+    var btnCancelRelogin = document.getElementById("btn-cancel-relogin");
+    var lnkAuthUrl = document.getElementById("lnk-open-auth-url");
+
+    if (aj.running) {
+      var phaseTxt = authPhaseLabel(aj.phase);
+      btnLogin.disabled = true;
+      btnLogin.textContent = phaseTxt;
+      btnRelogin.disabled = true;
+      btnRelogin.textContent = phaseTxt;
+      btnCancelLogin.style.display = "inline-flex";
+      btnCancelRelogin.style.display = "inline-flex";
+      var rawAuthUrl = String(aj.auth_url || "");
+      var safeLocalUrl = (
+        rawAuthUrl.indexOf("http://127.0.0.1:") === 0 ||
+        rawAuthUrl.indexOf("http://localhost:") === 0 ||
+        rawAuthUrl.indexOf("http://[::1]:") === 0
+      );
+      if (safeLocalUrl) {
+        lnkAuthUrl.href = rawAuthUrl;
+        lnkAuthUrl.style.display = "inline-flex";
+      } else {
+        lnkAuthUrl.style.display = "none";
+      }
+      ensureAuthPolling();
+    } else {
+      stopAuthPolling();
+      btnLogin.disabled = false;
+      btnLogin.textContent = t("driveLoginBtn");
+      btnRelogin.disabled = false;
+      btnRelogin.textContent = t("reloginBtn");
+      btnCancelLogin.style.display = "none";
+      btnCancelRelogin.style.display = "none";
+      lnkAuthUrl.style.display = "none";
+
+      if (state.awaitingLoginJobId && aj.job_id === state.awaitingLoginJobId) {
+        state.awaitingLoginJobId = 0;
+        if (aj.phase === "succeeded" || credsReady) {
+          showNotice("ok", t("loginSuccessToast"));
+        } else if (aj.phase === "failed" && aj.error) {
+          showNotice("error", aj.error);
+        } else if (aj.phase === "cancelled") {
+          showNotice("warn", t("loginCancelledToast"));
+        }
+      }
+    }
+
     var dotToken = document.getElementById("dot-token");
     var txtToken = document.getElementById("txt-token-state");
     var metaToken = document.getElementById("txt-token-meta");
 
-    if (th.checked_at) {
+    if (!credsReady) {
+      dotToken.className = "status-dot amber";
+      txtToken.textContent = t("tokenNotSetup");
+      metaToken.textContent = t("tokenNotSetupHint");
+    } else if (th.checked_at) {
       if (th.valid) {
         dotToken.className = "status-dot emerald";
         txtToken.textContent = t("tokenValid");
-        metaToken.textContent = t("checkedAt") + fmtTime(th.checked_at);
+        metaToken.textContent = "(" + t("checkedAt") + fmtTime(th.checked_at) + ")";
       } else {
         dotToken.className = "status-dot crimson";
         txtToken.textContent = t("tokenInvalid");
-        metaToken.textContent = (th.error ? th.error + " · " : "") + fmtTime(th.checked_at);
+        metaToken.textContent = th.error ? ("(" + th.error + ")") : "";
       }
     } else {
-      dotToken.className = "status-dot amber";
+      dotToken.className = "status-dot emerald";
       txtToken.textContent = t("tokenUnchecked");
       metaToken.textContent = t("neverChecked");
     }
@@ -2671,19 +3550,18 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
 
     if (dm.running && dm.pid > 0) {
       dotDaemon.className = "status-dot emerald";
-      txtDaemon.textContent = t("daemonRunning") + dm.pid;
+      txtDaemon.textContent = t("daemonRunning");
       btnDaemon.textContent = t("daemonStop");
       btnDaemon.className = "btn btn-sm btn-danger-outline";
-      var pollInfo = t("pollEvery") + (dm.poll_interval_sec || s.poll_interval_sec || 30) + "s";
-      pollInfo += dm.last_poll_at ? (t("lastPoll") + fmtTime(dm.last_poll_at)) : t("noPollYet");
+      var pollInfo = "(" + t("pollEvery") + (dm.poll_interval_sec || s.poll_interval_sec || 30) + "s";
+      pollInfo += (dm.last_poll_at ? (t("lastPoll") + fmtTime(dm.last_poll_at)) : t("noPollYet")) + ")";
       metaDaemon.textContent = pollInfo;
     } else {
       dotDaemon.className = "status-dot";
       txtDaemon.textContent = t("daemonStopped");
       btnDaemon.textContent = t("daemonStart");
       btnDaemon.className = "btn btn-sm";
-      var baseInterval = dm.poll_interval_sec || s.poll_interval_sec || 30;
-      metaDaemon.textContent = t("pollEvery") + baseInterval + "s" + (dm.last_error ? (" · " + dm.last_error) : "");
+      metaDaemon.textContent = dm.last_error ? ("(" + dm.last_error + ")") : "";
     }
 
     document.getElementById("txt-drive-root").textContent = (s.drive_root_folder || "antigravity-sync") + "/";
@@ -2696,6 +3574,7 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
       document.getElementById("inp-proxy-url").value = s.proxy_url || "";
       document.getElementById("inp-drive-root").value = s.drive_root_folder || "antigravity-sync";
       document.getElementById("inp-poll-interval").value = s.poll_interval_sec || (dm.poll_interval_sec || 30);
+      document.getElementById("inp-oauth-cid").value = s.oauth_client_id || "";
     }
     document.getElementById("txt-config-path").textContent = s.config_path || "";
   }
@@ -2757,7 +3636,7 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
       }
 
       html += '<div class="wt-actions">' +
-          '<input type="text" class="wt-branch-input mono js-wt-target" value="' + esc(targetHint) + '" placeholder="' + esc(t("targetBranchPlaceholder")) + '">' +
+          '<input type="text" class="wt-branch-input mono js-wt-target" aria-label="' + esc(t("targetBranchPlaceholder")) + '" value="' + esc(targetHint) + '" placeholder="' + esc(t("targetBranchPlaceholder")) + '">' +
           '<label class="check-label" style="font-size:12px;">' +
             '<input type="checkbox" class="js-wt-cleanup" checked>' +
             '<span>' + esc(t("cleanupAfterMerge")) + '</span>' +
@@ -2857,7 +3736,7 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
         '</div>' +
 
         '<div class="relay-action-bar">' +
-          '<input type="text" class="note-input js-push-note" data-project="' + esc(p.name) + '" value="' + esc(noteVal) + '" placeholder="' + esc(t("notePlaceholder")) + '">' +
+          '<input type="text" class="note-input js-push-note" aria-label="' + esc(t("notePlaceholder")) + '" data-project="' + esc(p.name) + '" value="' + esc(noteVal) + '" placeholder="' + esc(t("notePlaceholder")) + '">' +
           '<label class="check-label" style="font-size:12.5px;">' +
             '<input type="checkbox" class="js-push-wip"' + (p.include_wip ? ' checked' : '') + '>' +
             '<span>' + esc(t("pushWipCheck")) + '</span>' +
@@ -2985,11 +3864,25 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
   document.getElementById("form-settings").addEventListener("submit", async function (ev) {
     ev.preventDefault();
     try {
-      await apiPost("/api/settings", {
+      var settingsPayload = {
         proxy_url: document.getElementById("inp-proxy-url").value.trim(),
         drive_root_folder: document.getElementById("inp-drive-root").value.trim(),
         poll_interval_sec: Number(document.getElementById("inp-poll-interval").value)
-      });
+      };
+      var cidVal = document.getElementById("inp-oauth-cid").value.trim();
+      var csecVal = document.getElementById("inp-oauth-csec").value.trim();
+      if (cidVal && csecVal) {
+        settingsPayload.client_id = cidVal;
+        settingsPayload.client_secret = csecVal;
+      } else if (!cidVal && !csecVal && state.status && state.status.custom_oauth_configured) {
+        settingsPayload.client_id = "";
+        settingsPayload.client_secret = "";
+      } else if (Boolean(cidVal) !== Boolean(csecVal)) {
+        settingsPayload.client_id = cidVal;
+        settingsPayload.client_secret = csecVal;
+      }
+      await apiPost("/api/settings", settingsPayload);
+      document.getElementById("inp-oauth-csec").value = "";
       document.getElementById("settings-drawer").classList.remove("dirty");
       showNotice("ok", t("savedSettingsToast"));
       await refreshStatus(false);
@@ -2997,6 +3890,58 @@ window.__ACSYNC_BOOT__ = __ACSYNC_BOOT_JSON__;
       showNotice("error", err.message);
     }
   });
+
+  async function triggerBrowserDriveLogin(proxyOverride, btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = t("driveLoggingIn");
+    hideNotice();
+    try {
+      var body = { async: true };
+      if (typeof proxyOverride === "string") {
+        body.proxy_url = proxyOverride;
+      }
+      var res = await apiPost("/api/auth/login", body);
+      if (res.auth_job && res.auth_job.job_id) {
+        state.awaitingLoginJobId = res.auth_job.job_id;
+      }
+      ensureAuthPolling();
+      await refreshStatus(false);
+    } catch (err) {
+      btnEl.disabled = false;
+      btnEl.textContent = (btnEl.id === "btn-relogin-drive") ? t("reloginBtn") : t("driveLoginBtn");
+      showNotice("error", err.message);
+    }
+  }
+
+  async function cancelBrowserDriveLogin() {
+    try {
+      state.awaitingLoginJobId = 0;
+      stopAuthPolling();
+      await apiPost("/api/auth/cancel", {});
+      showNotice("warn", t("loginCancelledToast"));
+      await refreshStatus(false);
+    } catch (err) {
+      showNotice("error", err.message);
+    }
+  }
+
+  document.getElementById("inp-onboard-proxy").addEventListener("input", function () {
+    state.userEditedOnboardProxy = true;
+    updateOnboardProxyHint(state.status);
+  });
+
+  document.getElementById("btn-drive-login").addEventListener("click", async function (ev) {
+    var proxyVal = document.getElementById("inp-onboard-proxy").value.trim();
+    await triggerBrowserDriveLogin(proxyVal, ev.currentTarget);
+  });
+
+  document.getElementById("btn-relogin-drive").addEventListener("click", async function (ev) {
+    var proxyVal = document.getElementById("inp-proxy-url").value.trim();
+    await triggerBrowserDriveLogin(proxyVal, ev.currentTarget);
+  });
+
+  document.getElementById("btn-cancel-login").addEventListener("click", cancelBrowserDriveLogin);
+  document.getElementById("btn-cancel-relogin").addEventListener("click", cancelBrowserDriveLogin);
 
   document.getElementById("btn-verify-token").addEventListener("click", async function (ev) {
     var btn = ev.currentTarget;

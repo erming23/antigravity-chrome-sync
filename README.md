@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md) · [Architecture & Security](docs/architecture.md) · [AI Agent Skill](skills/antigravity-chrome-sync/SKILL.md)
 
-[![CI](https://github.com/your-org/antigravity-chrome-sync/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![CI](https://github.com/erming23/antigravity-chrome-sync/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20%2B%20rclone)-brightgreen.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -89,7 +89,8 @@ For a deep dive into capsule internals, Drive ACL mechanics, and security contro
 
 1. **Python `>= 3.10`**
 2. **Git** (`git --version`)
-3. **`rclone`** ([rclone.org/downloads](https://rclone.org/downloads/)):
+3. **`rclone`** — either let `acsync` download and SHA-256 verify the official binary automatically (`acsync install-rclone` or `acsync init --install-rclone`), or install via your OS package manager ([rclone.org/downloads](https://rclone.org/downloads/)):
+   - **Auto-install (any OS, no admin/PATH setup required)**: `acsync install-rclone`
    - **Windows**: `winget install Rclone.Rclone`
    - **macOS**: `brew install rclone`
    - **Linux**: `sudo apt install rclone` (or `curl https://rclone.org/install.sh | sudo bash`)
@@ -97,17 +98,18 @@ For a deep dive into capsule internals, Drive ACL mechanics, and security contro
 ### Install
 
 ```bash
-git clone https://github.com/your-org/antigravity-chrome-sync.git
+git clone https://github.com/erming23/antigravity-chrome-sync.git
 cd antigravity-chrome-sync
 
-# Recommended: isolated CLI installation via pipx
+# Recommended: isolated CLI installation via pipx or uv
 pipx install .
+# or: uv tool install .
 
 # Or editable install inside a virtual environment
 pip install -e .
 ```
 
-Both `acsync` (short primary command) and `antigravity-chrome-sync` (full alias) are registered on your `PATH`.
+Both `acsync` (short primary command), `antigravity-chrome-sync` (full alias), and `python -m antigravity_chrome_sync` are available. Run `acsync --version` to verify the installation.
 
 ---
 
@@ -116,12 +118,12 @@ Both `acsync` (short primary command) and `antigravity-chrome-sync` (full alias)
 ### 1. Initialize Configuration & Authorize Master Google Drive
 
 ```bash
-# Initialize user config directory and inspect local prerequisites
-acsync init
+# Initialize user config directory (add --install-rclone to auto-download official rclone if missing)
+acsync init --install-rclone
 
-# Run one-time OAuth in your browser for your master Google Drive account
-# (Tip: pass --client-id and --client-secret for dedicated API quota; see below)
-acsync auth
+# Run one-time OAuth for your master Google Drive account
+# (Pass --open-browser to launch your browser automatically, or open the printed local auth URL)
+acsync auth --open-browser
 
 # Verify git, rclone, network proxy, and OAuth token health
 acsync doctor
@@ -195,24 +197,26 @@ All commands support human-readable output by default and deterministic single-l
 
 | Command | Description |
 | :--- | :--- |
-| `acsync init` | Initialize `config.json` and check local environment readiness |
-| `acsync auth` | Run one-time OAuth authorization for the master Google Drive account via `rclone` |
-| `acsync doctor` | Diagnose `git`, `rclone`, proxy configuration, and Google Drive OAuth token health |
+| `acsync --version` (`-V`) | Print the installed `acsync` version (`--json` supported) |
+| `acsync init [--install-rclone]` | Initialize `config.json` and optionally install SHA-256 verified official `rclone` |
+| `acsync install-rclone` | Auto-download and SHA-256 verify the official `rclone` binary into `<data_dir>/bin/` |
+| `acsync auth` | Run one-time OAuth authorization for the master Google Drive account via `rclone` (`--open-browser`, `--proxy-url`) |
+| `acsync doctor [--offline]` | Diagnose `git`, `rclone`, proxy configuration, and Google Drive OAuth token health |
 | `acsync status` | Show baton lease states, pending worktrees, accounts, daemon status, and token health |
 | `acsync accounts add --email <addr>` | Add a worker Google account email to the local whitelist |
 | `acsync accounts remove --email <addr>` | Remove a worker Google account email from the whitelist |
 | `acsync accounts list` | List whitelisted worker Google accounts and sync timestamps |
 | `acsync accounts sync-perms [--project <name>]` | Silently grant/revoke Drive folder `writer` permissions (`sendNotificationEmail=false`) |
-| `acsync projects add --name <name> --path <dir>` | Register a local Git repository or folder (`--trigger`, `--include-wip`, `--bundle-all`, `--exclude`) |
+| `acsync projects add --name <name> --path <dir>` | Register a local Git repository or folder (`--trigger`, `--include-wip`, `--bundle-all`, `--exclude`, `--default-worktree`) |
 | `acsync projects list` | List registered projects, baton states, and post-commit hook status |
-| `acsync projects toggle --name <name> ...` | Update `--enabled`, `--trigger`, `--include-wip`, `--bundle-all`, or `--default-worktree` |
+| `acsync projects toggle --name <name> ...` | Update `--enabled <true\|false>`, `--trigger <manual\|post-commit>`, `--include-wip <true\|false>`, `--bundle-all <true\|false>`, or `--default-worktree` |
 | `acsync projects remove --name <name>` | Unregister a project (and cleanly remove any managed `post-commit` hook block) |
-| `acsync push --project <name> [options]` | Scan secrets, build `git bundle` capsule (`--note`, `--include-wip`, `--worktree`), upload `<project>-latest.zip`, and print prompt |
-| `acsync prompt --project <name> [--copy]` | Generate (and optionally copy to clipboard) the Web Gemini relay prompt |
+| `acsync push --project <name> [options]` | Scan secrets, build `git bundle` capsule (`--note`, `--include-wip`, `--bundle-all`, `--worktree`, `--lang zh\|en`), upload `<project>-latest.zip`, and print prompt |
+| `acsync prompt --project <name> [options]` | Generate the Web Gemini relay prompt (`--task <text>`, `--lang zh\|en`, `--copy`) |
 | `acsync pull [--project <name>] [--dry-run]` | Download `<project>-from-gemini-*.zip`, land into isolated worktree, and move cloud zip to `applied/` |
 | `acsync merge --project <name> --worktree <path>` | Merge verified worktree into `--target-branch` (or source branch) with optional `--cleanup` |
 | `acsync cleanup-worktree --project <name> --worktree <path>` | Discard an unmerged return worktree (`--delete-branch` to remove its temporary branch) |
-| `acsync web [--port 8765]` | *(Opt-in)* Start local loopback (`127.0.0.1`) Web dashboard |
+| `acsync web [--port 8765] [--no-browser]` | *(Opt-in)* Start local loopback (`127.0.0.1`) Web dashboard |
 | `acsync daemon start\|stop\|status` | *(Opt-in)* Manage detached background poller (`--interval <sec>`) |
 
 ---
@@ -275,18 +279,18 @@ acsync auth \
   --client-secret "GOCSPX-example-secret-value"
 ```
 
-*(If your OAuth app stays in "Testing" publishing status, Google expires refresh tokens after 7 days; publishing the personal app to "In production" without sensitive-scope verification Request keeps personal refresh tokens long-lived, or simply re-run `acsync auth` when `acsync doctor` reports `TOKEN_EXPIRED`.)*
+*(If your OAuth app stays in "Testing" publishing status, Google expires refresh tokens after 7 days; publishing the personal app to "In production" without sensitive-scope verification keeps personal refresh tokens long-lived, or simply re-run `acsync auth` when `acsync doctor` reports a token refresh error / `DRIVE_AUTH_FAILED`.)*
 
 ### Network Proxy Configuration (`--proxy-url` vs Direct Connection)
 
-- **Default (Direct Connection)**: Out of the box, `proxy_url` is `""` (direct connection to Google APIs). Ambient `ALL_PROXY` variables are stripped so SOCKS proxies never break stdlib HTTP calls unexpectedly.
-- **Explicit HTTP / HTTPS / SOCKS5 Proxy**: If your workstation accesses Google Drive through a local proxy (for example `http://127.0.0.1:7890`), pass `--proxy-url` during setup/auth or configure `"proxy_url"` in `config.json`:
+- **Default (Direct Connection)**: Out of the box, `proxy_url` is `""` (direct connection to Google APIs). Ambient `ALL_PROXY` variables are stripped so unexpected shell proxies never break stdlib HTTP calls.
+- **Explicit HTTP / HTTPS / SOCKS5 Proxy**: If your workstation accesses Google Drive through a local proxy (for example `http://127.0.0.1:7890` or `socks5://127.0.0.1:1080`), pass `--proxy-url` during `init` or `auth` (persisted automatically when `config.json` exists):
 
 ```bash
-acsync auth --proxy-url http://127.0.0.1:7890
+acsync auth --proxy-url http://127.0.0.1:7890 --open-browser
 ```
 
-- **Automatic Localhost Bypass**: `acsync` enforces `NO_PROXY=127.0.0.1,localhost` in both `urllib` and `rclone` subprocesses so local OAuth loopback callbacks (`http://127.0.0.1:53682/`) and `acsync web` (`http://127.0.0.1:8765/`) never route through your proxy.
+- **Automatic Localhost Bypass**: `acsync` enforces localhost bypass (`127.0.0.1`, `localhost`, `::1`) across both `urllib` and `rclone` subprocesses so local OAuth loopback callbacks (`http://127.0.0.1:53682/`) and `acsync web` (`http://127.0.0.1:8765/`) never route through your proxy.
 
 ---
 
@@ -302,10 +306,10 @@ Install or symlink `skills/antigravity-chrome-sync/` into your agent's skills di
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/unit tests/integration -q
+pytest tests/unit tests/integration tests/e2e -q
 ```
 
-An example zero-dependency web mini-game (`examples/parkour-demo/`) is also included in the repository for practicing end-to-end local ↔ Web Gemini relays safely.
+An example zero-dependency web mini-game ([`examples/parkour-demo/`](examples/parkour-demo/README.md)) is included for practicing end-to-end local ↔ Web Gemini relays—copy it into a standalone folder and run `git init` to try a full round-trip safely. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md) for contributor guidelines and vulnerability reporting.
 
 ---
 

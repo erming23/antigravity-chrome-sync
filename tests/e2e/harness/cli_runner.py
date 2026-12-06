@@ -1,4 +1,4 @@
-"""Subprocess runner for scripts/handoffctl.py enforcing contractVersion: 1."""
+"""Subprocess runner for scripts/acsync.py enforcing deterministic JSON CLI contracts."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def get_repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def resolve_handoffctl_path() -> Path:
+def resolve_acsync_path() -> Path:
     override = (
         os.environ.get("ACSYNC_PATH", "").strip()
         or os.environ.get("HANDOFFCTL_PATH", "").strip()
@@ -39,6 +39,9 @@ def resolve_handoffctl_path() -> Path:
     if override:
         return Path(override).resolve()
     return (get_repo_root() / "scripts" / "acsync.py").resolve()
+
+
+resolve_handoffctl_path = resolve_acsync_path
 
 
 @dataclass
@@ -67,11 +70,11 @@ def run_cli(
     enforce_budget: bool = True,
     enforce_envelope: bool = True,
 ) -> CliRunResult:
-    """Execute handoffctl.py hermetically and enforce contractVersion: 1 invariants."""
-    handoffctl = resolve_handoffctl_path()
-    assert handoffctl.is_file(), f"handoffctl.py not found at {handoffctl}"
+    """Execute acsync.py hermetically and enforce CLI JSON envelope invariants."""
+    launcher = resolve_acsync_path()
+    assert launcher.is_file(), f"acsync.py not found at {launcher}"
 
-    cmd: list[str] = [sys.executable, str(handoffctl)]
+    cmd: list[str] = [sys.executable, str(launcher)]
     if data_dir is not None:
         cmd.extend(["--data-dir", str(data_dir)])
     if config_path is not None:

@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -14,6 +16,8 @@ from antigravity_chrome_sync.models import ErrorCode, StderrLogger
 from antigravity_chrome_sync.security import clean_git_env
 
 RunnerFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+DEFAULT_PROBE_TIMEOUT_SEC = 2.5
+DEFAULT_PROBE_CACHE_TTL_SEC = 2.0
 
 
 class OrcaError(Exception):
@@ -88,6 +92,34 @@ def _default_git_runner(cmd: Sequence[str], timeout: float) -> subprocess.Comple
     )
 
 
+def _is_linux_gnome_screen_reader(exe_path: str) -> bool:
+    """Return True if exe_path is the GNOME assistive screen reader (/usr/bin/orca) on Linux."""
+    norm_raw = exe_path.replace("\\", "/")
+    try:
+        resolved_str = str(Path(exe_path).resolve(strict=False)).replace("\\", "/")
+    except OSError:
+        resolved_str = norm_raw
+
+    if norm_raw in {"/usr/bin/orca", "/bin/orca"} or resolved_str in {"/usr/bin/orca", "/bin/orca"}:
+        return True
+
+    try:
+        with Path(exe_path).open("rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+
+    if not head or b"\x00" in head:
+        return False
+
+    text = head.decode("utf-8", errors="ignore").lower()
+    if "orca.orca" in text or "org.gnome.orca" in text:
+        return True
+    if "gnome" in text and "screen reader" in text:
+        return True
+    return False
+
+
 def find_orca_executable(explicit: str | Path | None = None) -> str | None:
     """Locate the Orca CLI binary, preferring orca.exe over .cmd shims on Windows."""
     if explicit is not None and str(explicit).strip():
@@ -110,7 +142,12 @@ def find_orca_executable(explicit: str | Path | None = None) -> str | None:
             return resolved
         return env_cmd
 
-    return shutil.which("orca.exe") or shutil.which("orca")
+    found = shutil.which("orca.exe") or shutil.which("orca")
+    if not found:
+        return None
+    if sys.platform.startswith("linux") and _is_linux_gnome_screen_reader(found):
+        return None
+    return found
 
 
 class OrcaBridge:
@@ -123,6 +160,8 @@ class OrcaBridge:
         git_runner: RunnerFn | None = None,
         orca_exe: str | Path | None = None,
         timeout_sec: float = 15.0,
+        probe_timeout_sec: float = DEFAULT_PROBE_TIMEOUT_SEC,
+        cache_ttl_sec: float = 5.0,
         logger: StderrLogger | None = None,
     ) -> None:
         self._custom_runner = runner is not None
@@ -130,7 +169,14 @@ class OrcaBridge:
         self._git_runner: RunnerFn = git_runner or _default_git_runner
         self._explicit_orca_exe = orca_exe
         self.timeout_sec = timeout_sec
+        self.probe_timeout_sec = probe_timeout_sec
+        self.cache_ttl_sec = cache_ttl_sec
         self.logger = logger or StderrLogger(component="orca_bridge")
+        self._available_cache: tuple[bool, float] | None = None
+
+    def clear_cache(self) -> None:
+        """Invalidate cached Orca availability probe result."""
+        self._available_cache = None
 
     def _resolve_orca_cmd_prefix(self) -> str | None:
         exe = find_orca_executable(self._explicit_orca_exe)
@@ -140,14 +186,20 @@ class OrcaBridge:
             return "orca"
         return None
 
-    def _run_orca_json(self, args: list[str]) -> tuple[bool, dict[str, Any] | None, str]:
+    def _run_orca_json(
+        self,
+        args: list[str],
+        *,
+        timeout: float | None = None,
+    ) -> tuple[bool, dict[str, Any] | None, str]:
         exe = self._resolve_orca_cmd_prefix()
         if not exe:
             return False, None, "orca binary not found"
 
+        effective_timeout = self.timeout_sec if timeout is None else timeout
         cmd = [exe, *args]
         try:
-            proc = self._runner(cmd, self.timeout_sec)
+            proc = self._runner(cmd, effective_timeout)
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
             return False, None, str(exc)
 
@@ -208,9 +260,9 @@ class OrcaBridge:
         raw = (proc.stdout or "").strip()
         return Path(raw).resolve(strict=False) if raw else None
 
-    def is_available(self) -> bool:
-        """Return True only when Orca app, runtime, and graph are ready."""
-        ok, payload, _ = self._run_orca_json(["status", "--json"])
+    def _probe_available(self) -> bool:
+        probe_timeout = min(self.timeout_sec, self.probe_timeout_sec)
+        ok, payload, _ = self._run_orca_json(["status", "--json"], timeout=probe_timeout)
         if not ok or not isinstance(payload, Mapping):
             return False
         result = payload.get("result")
@@ -229,6 +281,17 @@ class OrcaBridge:
             if not isinstance(graph, Mapping) or graph.get("state") != "ready":
                 return False
         return True
+
+    def is_available(self, *, use_cache: bool = True) -> bool:
+        """Return True only when Orca app, runtime, and graph are ready."""
+        now = time.monotonic()
+        if use_cache and self._available_cache is not None:
+            cached_val, cached_at = self._available_cache
+            if self.cache_ttl_sec <= 0 or (now - cached_at) < self.cache_ttl_sec:
+                return cached_val
+        available = self._probe_available()
+        self._available_cache = (available, time.monotonic())
+        return available
 
     def find_managed_repo(self, project_path: Path | str) -> OrcaRepoInfo | None:
         """Return OrcaRepoInfo if project_path (or its git common root) is registered as kind='git'."""
@@ -351,6 +414,7 @@ class OrcaBridge:
                             via_orca=True,
                             repo_id=repo_info.id,
                         )
+                self.clear_cache()
                 self.logger.log(
                     "orca_worktree_create_fallback",
                     status="warn",
@@ -421,6 +485,7 @@ class OrcaBridge:
                     branch_deleted=delete_branch,
                     worktree_path=wt,
                 )
+            self.clear_cache()
             self.logger.log(
                 "orca_worktree_rm_fallback",
                 status="warn",

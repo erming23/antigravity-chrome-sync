@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ from typing import Any
 import pytest
 
 from antigravity_chrome_sync.config_store import load_config, load_state, sha256_file
-from antigravity_chrome_sync.drive_client import DriveFile, SyncPermsResult
+from antigravity_chrome_sync.drive_client import DriveError, DriveFile, SyncPermsResult
 from antigravity_chrome_sync.engine import EngineError, HandoffEngine
 from antigravity_chrome_sync.git_capsule import list_worktrees
 from antigravity_chrome_sync.models import ErrorCode, LeaseState, TokenHealth, utc_now_iso
@@ -169,28 +170,7 @@ def _offline_orca() -> OrcaBridge:
 def test_m3_modules_stdlib_only_and_zero_asserts() -> None:
     src_dir = Path(__file__).resolve().parents[2] / "src" / "antigravity_chrome_sync"
     m3_files = ["orca_bridge.py", "git_capsule.py", "engine.py", "daemon.py"]
-    allowed_roots = {
-        "__future__",
-        "argparse",
-        "antigravity_chrome_sync",
-        "ctypes",
-        "dataclasses",
-        "datetime",
-        "json",
-        "os",
-        "pathlib",
-        "re",
-        "shlex",
-        "shutil",
-        "signal",
-        "subprocess",
-        "sys",
-        "tempfile",
-        "time",
-        "typing",
-        "uuid",
-        "zipfile",
-    }
+    allowed_roots = set(sys.stdlib_module_names) | {"__future__", "antigravity_chrome_sync"}
     for fname in m3_files:
         tree = ast.parse((src_dir / fname).read_text(encoding="utf-8"), filename=fname)
         for node in ast.walk(tree):
@@ -766,3 +746,190 @@ def test_cleanup_worktree_rejects_gemini_return_root_and_project_name_and_remove
     assert readded["project"]["lease_state"] == LeaseState.LOCAL_ACTIVE.value
     assert readded["project"]["pending_worktrees"] == []
     assert engine.push("ReuseProj")["lease_state"] == LeaseState.CLOUD_IN_PROGRESS.value
+
+
+def test_unborn_branch_merge_and_move_to_applied_403_resilience_and_safe_download_name(
+    tmp_path: Path,
+) -> None:
+    # 1. Unborn Git repo: push with include_wip=True -> cloud return bundle -> pull -> merge onto unborn main
+    unborn = tmp_path / "UnbornProj"
+    unborn.mkdir()
+    _git(unborn, "init", "-b", "main")
+    _git(unborn, "config", "user.name", "Local User")
+    _git(unborn, "config", "user.email", "local@example.com")
+    (unborn / "seed.py").write_text("SEED = 1\n", encoding="utf-8")
+
+    drive = FakeDriveClient(tmp_path / "drive")
+    downloaded_dest_names: list[str] = []
+    orig_download = drive.download_file
+
+    def _spy_download(file_id: str, dest_path: str | Path, remote_path: str | None = None) -> Path:
+        downloaded_dest_names.append(Path(dest_path).name)
+        return orig_download(file_id, dest_path, remote_path)
+
+    drive.download_file = _spy_download  # type: ignore[method-assign]
+
+    data_dir = tmp_path / "rt_unborn"
+    engine = HandoffEngine(data_dir=data_dir, drive_client=drive, orca_bridge=_offline_orca())
+    engine.projects_add("UnbornProj", unborn, include_wip=True)
+
+    push_res = engine.push("UnbornProj", note="initial unborn handoff", include_wip=True)
+    assert push_res["lease_state"] == LeaseState.CLOUD_IN_PROGRESS.value
+
+    cap_zip = Path(drive.upload_calls[-1][2])
+    stage = tmp_path / "unborn_cloud_stage"
+    with zipfile.ZipFile(cap_zip, "r") as zf:
+        zf.extract("repo.bundle", stage)
+        manifest = json.loads(zf.read(".handoff_context/MANIFEST.json").decode("utf-8"))
+
+    cloud_ws = tmp_path / "unborn_cloud_ws"
+    cloud_ws.mkdir()
+    _git(cloud_ws, "init", "-b", "main")
+    _git(cloud_ws, "config", "user.name", "Cloud Gemini")
+    _git(cloud_ws, "config", "user.email", "cloud@example.com")
+    _git(cloud_ws, "fetch", str(stage / "repo.bundle"), f"{manifest['wip_ref']}:refs/heads/wip-start")
+    _git(cloud_ws, "checkout", "wip-start")
+    (cloud_ws / "seed.py").write_text("SEED = 2\n", encoding="utf-8")
+    _git(cloud_ws, "add", "seed.py")
+    _git(cloud_ws, "commit", "-m", "feat: complete initial repo")
+    ret_bundle = tmp_path / "unborn_return.bundle"
+    _git(cloud_ws, "bundle", "create", str(ret_bundle), "HEAD")
+    ret_zip = tmp_path / "UnbornProj-from-gemini-20261206-120000.zip"
+    with zipfile.ZipFile(ret_zip, "w") as zf:
+        zf.write(ret_bundle, arcname="return.bundle")
+
+    # Simulate multi-account Drive 403 on move_to_applied (worker owns file in My Drive)
+    def _fail_move_403(file_id: str, project_folder_id: str, applied_folder_id: str) -> dict[str, Any]:
+        raise DriveError(
+            ErrorCode.DRIVE_API_ERROR,
+            "Drive API HTTP 403: insufficientFilePermissions - cannot modify parents",
+            status_code=403,
+        )
+
+    drive.move_to_applied = _fail_move_403  # type: ignore[method-assign]
+    drive.add_remote_return("folder-proj-UnbornProj", ret_zip, file_id="fid-403-worker")
+
+    pull_res = engine.pull("UnbornProj")
+    assert len(pull_res["applied"]) == 1
+    assert pull_res["applied"][0]["archived_to_applied"] is False
+    assert any("403" in w or "permission" in w.lower() for w in pull_res["warnings"])
+    # Verify download_file NEVER used untrusted rf.name as destination filename
+    assert downloaded_dest_names == ["return_archive.zip"]
+
+    # State MUST still mark fid-403-worker & sha256 applied so subsequent pulls never loop!
+    st = load_state(data_dir / "state.json")
+    assert "fid-403-worker" in st.applied_file_ids
+    assert sha256_file(ret_zip) in st.applied_hashes
+
+    pull_second = engine.pull("UnbornProj")
+    assert pull_second["applied"] == []
+    assert pull_second["skipped"][0]["reason"] == "file_id_dedup"
+    assert len(downloaded_dest_names) == 1  # Not re-downloaded!
+
+    # Clean local untracked seed.py and merge onto unborn main cleanly
+    (unborn / "seed.py").unlink()
+    wt_path = pull_res["applied"][0]["worktree"]["path"]
+    merge_res = engine.merge_worktree("UnbornProj", wt_path, target_branch="main", cleanup=True)
+    assert merge_res["lease_state"] == LeaseState.LOCAL_ACTIVE.value
+    assert merge_res["target_branch"] == "main"
+    assert merge_res["cleaned_up"] is True
+    assert _git(unborn, "symbolic-ref", "--short", "HEAD") == "main"
+    assert (unborn / "seed.py").read_text(encoding="utf-8") == "SEED = 2\n"
+
+
+def test_project_name_validation_detached_worktree_hook_guard_and_non_git_bundle_merge(
+    tmp_path: Path,
+) -> None:
+    drive = FakeDriveClient(tmp_path / "drive")
+    data_dir = tmp_path / "rt_misc"
+    engine = HandoffEngine(data_dir=data_dir, drive_client=drive, orca_bridge=_offline_orca())
+
+    repo = tmp_path / "ValidRepo"
+    base_sha = _init_repo(repo)
+
+    # 1. Windows reserved names, illegal chars, control chars, trailing dots/spaces rejected
+    for bad_name in ("CON", "nul", "NUL.txt", "COM1", "lpt9", "a:b", "a*b", "a?b", "bad.", "bad ", "a\nb"):
+        with pytest.raises(EngineError) as exc:
+            engine.projects_add(bad_name, repo)
+        assert exc.value.code == ErrorCode.INVALID_ARGS
+
+    # 2. post-commit hook contains ACSYNC_INTERNAL_GIT re-entrancy guard & push records worktree/note
+    wt_det = tmp_path / "DetachedWt"
+    _git(repo, "worktree", "add", "--detach", str(wt_det), base_sha)
+    (wt_det / "det.py").write_text("DET = 1\n", encoding="utf-8")
+    _git(wt_det, "add", "det.py")
+    _git(wt_det, "commit", "-m", "detached commit")
+    det_sha = _git(wt_det, "rev-parse", "HEAD")
+
+    engine.projects_add("DetProj", repo, trigger_mode="post-commit")
+    hook_content = (repo / ".git" / "hooks" / "post-commit").read_text(encoding="utf-8")
+    assert '[ -n "$ACSYNC_INTERNAL_GIT" ] && exit 0' in hook_content
+
+    push_det = engine.push("DetProj", note="detached note", worktree_path=str(wt_det))
+    assert push_det["base_commit"] == det_sha
+    status_proj = engine.projects_list()["projects"][0]
+    assert status_proj["last_push_note"] == "detached note"
+    assert Path(status_proj["last_push_worktree"]).resolve() == wt_det.resolve()
+
+    # Advancing main does NOT falsely mark detached worktree push as DIVERGED when wt_det didn't move
+    (repo / "main_other.py").write_text("M = 1\n", encoding="utf-8")
+    _git(repo, "add", "main_other.py")
+    _git(repo, "commit", "-m", "main commit unrelated to wt_det")
+
+    snap_ret = tmp_path / "DetProj-from-gemini-20261206-123000.zip"
+    with zipfile.ZipFile(snap_ret, "w") as zf:
+        zf.writestr("workspace/det.py", "DET = 2\n")
+    drive.add_remote_return("folder-proj-DetProj", snap_ret, file_id="fid-det-1")
+    pull_det = engine.pull("DetProj")
+    assert pull_det["projects"]["DetProj"]["lease_state"] == LeaseState.PENDING_REVIEW.value
+
+    # 3. Non-Git directory receiving a return.bundle merges files directly into project root
+    draft = tmp_path / "PlainDir"
+    draft.mkdir()
+    (draft / "main.py").write_text("print('v0')\n", encoding="utf-8")
+    engine.projects_add("PlainDir", draft)
+
+    bnd_file = tmp_path / "plain_ret.bundle"
+    _git(wt_det, "bundle", "create", str(bnd_file), "HEAD")
+    bnd_zip = tmp_path / "PlainDir-from-gemini-20261206-124000.zip"
+    with zipfile.ZipFile(bnd_zip, "w") as zf:
+        zf.write(bnd_file, arcname="return.bundle")
+    drive.add_remote_return("folder-proj-PlainDir", bnd_zip, file_id="fid-plain-bnd")
+
+    pull_plain = engine.pull("PlainDir")
+    plain_wt = pull_plain["applied"][0]["worktree"]["path"]
+    engine.merge_worktree("PlainDir", plain_wt, cleanup=True)
+    assert (draft / "det.py").read_text(encoding="utf-8") == "DET = 1\n"
+    assert not (draft / "repo").exists()
+
+    # 4. Transient move_to_applied failure on pull #1 does not create duplicate worktrees on pull #2
+    dedup_repo = tmp_path / "DedupProj"
+    _init_repo(dedup_repo)
+    engine.projects_add("DedupProj", dedup_repo)
+    engine.push("DedupProj", note="test dedup")
+
+    snap_dedup = tmp_path / "DedupProj-from-gemini-20261206-130000.zip"
+    with zipfile.ZipFile(snap_dedup, "w") as zf:
+        zf.writestr("workspace/app.py", "VALUE = 99\n")
+    drive.add_remote_return("folder-proj-DedupProj", snap_dedup, file_id="fid-dedup-move-timeout")
+
+    orig_move = drive.move_to_applied
+
+    def _fail_move_once(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise DriveError(ErrorCode.NETWORK_ERROR, "move_to_applied timed out")
+
+    drive.move_to_applied = _fail_move_once  # type: ignore[method-assign]
+    with pytest.raises(EngineError) as move_exc:
+        engine.pull("DedupProj")
+    assert move_exc.value.code == ErrorCode.NETWORK_ERROR
+
+    st_after_1 = load_state(engine.state_path)
+    assert len(st_after_1.projects["DedupProj"].pending_worktrees) == 1
+
+    # Restore move_to_applied -> second pull deduplicates via pending_worktree_dedup and archives cleanly
+    drive.move_to_applied = orig_move  # type: ignore[method-assign]
+    pull_retry = engine.pull("DedupProj")
+    assert any(s["reason"] == "pending_worktree_dedup" for s in pull_retry["skipped"])
+    st_after_2 = load_state(engine.state_path)
+    assert len(st_after_2.projects["DedupProj"].pending_worktrees) == 1
+    assert "fid-dedup-move-timeout" in st_after_2.applied_file_ids

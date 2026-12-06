@@ -96,14 +96,19 @@ def test_t1_f1_02_gitignore_protects_secrets_and_bin() -> None:
         tracked = run_git(repo_root, "ls-files").stdout
         assert ".secrets/rclone.conf" not in tracked
         assert "bin/rclone.exe" not in tracked
-        ignored = run_git(repo_root, "status", "--porcelain", "--ignored").stdout
-        assert "!! .secrets/" in ignored or "!! .secrets/rclone.conf" in ignored
+        for sample_ignored in (".secrets/rclone.conf", "bin/rclone.exe", ".runtime/state.json"):
+            chk = subprocess.run(
+                ["git", "-C", str(repo_root), "check-ignore", "-q", sample_ignored],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                shell=False,
+            )
+            assert chk.returncode == 0, f"Expected {sample_ignored} to be ignored by .gitignore"
 
 
-def test_t1_f1_03_bundled_rclone_version() -> None:
-    rclone_exe = get_repo_root() / "bin" / "rclone.exe"
+def test_t1_f1_03_bundled_rclone_version(e2e_env) -> None:
     proc = subprocess.run(
-        [str(rclone_exe), "version"],
+        [str(e2e_env.rclone_exe), "version"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -111,7 +116,14 @@ def test_t1_f1_03_bundled_rclone_version() -> None:
         shell=False,
         check=True,
     )
-    assert "v1.76" in proc.stdout
+    assert "rclone" in proc.stdout.lower()
+
+    iso_root, _, _ = _copy_isolated_auth_repo(e2e_env, with_rclone=True)
+    from antigravity_chrome_sync.config_store import resolve_default_rclone_exe
+
+    resolved = Path(resolve_default_rclone_exe(iso_root))
+    assert resolved.parent == (iso_root / "bin").resolve()
+    assert resolved.is_file()
 
 
 def test_t1_f1_04_auth_master_drive_writes_rclone_conf_isolated(e2e_env) -> None:
@@ -129,7 +141,7 @@ def test_t1_f1_04_auth_master_drive_writes_rclone_conf_isolated(e2e_env) -> None
     env = e2e_env.env.copy()
     env["FAKE_RCLONE_TOKEN"] = b64_tok
     proc = subprocess.run(
-        [sys.executable, str(iso_script)],
+        [sys.executable, str(iso_script), "--proxy-url", e2e_env.fake_drive.proxy_url],
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -163,6 +175,8 @@ def test_t1_f1_05_auth_master_drive_custom_oauth_client(e2e_env) -> None:
             "custom-cid-001",
             "--client-secret",
             "custom-csec-secret-999",
+            "--proxy-url",
+            e2e_env.fake_drive.proxy_url,
         ],
         env=e2e_env.env,
         stdin=subprocess.DEVNULL,
@@ -1166,7 +1180,7 @@ def test_t1_f10_05_daemon_start_second_time_is_idempotent(e2e_env) -> None:
 
 
 # ===========================================================================
-# F11 — contractVersion: 1 零交互 --json CLI 契约 (5 Tests)
+# F11 — 零交互 --json CLI 契约 (5 Tests)
 # ===========================================================================
 
 

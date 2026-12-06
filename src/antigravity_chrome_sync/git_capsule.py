@@ -140,17 +140,25 @@ def _run_git_text(
     )
 
 
+def _git_safe_config_args() -> list[str]:
+    flags = ["-c", "core.symlinks=false"]
+    if os.name == "nt":
+        flags.extend(["-c", "core.longpaths=true"])
+    return flags
+
+
 def _git_identity_env(repo_path: Path, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return an env dict injecting fallback git author/committer only if unset in git config."""
+    """Return an env dict injecting fallback git author/committer and internal hook guard."""
     env = clean_git_env(base_env)
+    env["ACSYNC_INTERNAL_GIT"] = "1"
     name_proc = _run_git_text(["-C", str(repo_path), "config", "user.name"])
     email_proc = _run_git_text(["-C", str(repo_path), "config", "user.email"])
     if name_proc.returncode != 0 or not (name_proc.stdout or "").strip():
-        env.setdefault("GIT_AUTHOR_NAME", "Anti-Chrome Handoff")
-        env.setdefault("GIT_COMMITTER_NAME", "Anti-Chrome Handoff")
+        env.setdefault("GIT_AUTHOR_NAME", "antigravity-chrome-sync")
+        env.setdefault("GIT_COMMITTER_NAME", "antigravity-chrome-sync")
     if email_proc.returncode != 0 or not (email_proc.stdout or "").strip():
-        env.setdefault("GIT_AUTHOR_EMAIL", "handoff@local")
-        env.setdefault("GIT_COMMITTER_EMAIL", "handoff@local")
+        env.setdefault("GIT_AUTHOR_EMAIL", "acsync@localhost")
+        env.setdefault("GIT_COMMITTER_EMAIL", "acsync@localhost")
     return env
 
 
@@ -313,6 +321,22 @@ def resolve_target_worktree(
                 )
             return wt
 
+    cand_path = Path(candidate).expanduser().resolve(strict=False)
+    if cand_path.is_dir() and is_git_repo(cand_path):
+        top_proc = _run_git_text(["-C", str(cand_path), "rev-parse", "--show-toplevel"])
+        toplevel_str = (top_proc.stdout or "").strip() if top_proc.returncode == 0 else ""
+        root_hint = f" ('{toplevel_str}')" if toplevel_str else ""
+        details_map: dict[str, Any] = {"worktree": candidate}
+        if toplevel_str:
+            details_map["worktree_root"] = toplevel_str
+        raise CapsuleError(
+            ErrorCode.WORKTREE_NOT_FOUND,
+            f"Worktree not found in repository: '{candidate}' is a subdirectory inside a Git repository. "
+            f"Point `projects add --path` to the Git repository/worktree root{root_hint}, "
+            "or copy the subdirectory to a standalone folder first.",
+            details=details_map,
+        )
+
     raise CapsuleError(
         ErrorCode.WORKTREE_NOT_FOUND,
         f"Worktree not found in repository: {candidate}",
@@ -437,6 +461,32 @@ def _render_handoff_md(
     commit_label = base_commit or "(none)"
     wip_label = wip_ref or "(none)"
     note_label = note.strip() or "(none)"
+    if mode == "snapshot":
+        return (
+            f"# Handoff Capsule — {project_name}\n\n"
+            f"- **Project**: `{project_name}`\n"
+            f"- **Mode**: `{mode}`\n"
+            f"- **Source Branch**: `{branch_label}`\n"
+            f"- **Base Commit**: `{commit_label}`\n"
+            f"- **WIP Ref**: `{wip_label}`\n"
+            f"- **Timestamp (UTC)**: `{created_at}`\n"
+            f"- **Files Included**: `{file_count}`\n"
+            f"- **Note**: {note_label}\n\n"
+            "## Instructions for Web Gemini / Cloud Chrome Relay\n\n"
+            "### 1. Continuous Offline Multi-Round Check (IMPORTANT)\n"
+            "Before unpacking this capsule, check the same shared Google Drive folder for any **newer, unarchived** "
+            f"`{project_name}-from-gemini-*.zip` from an earlier cloud round when the local PC is offline:\n"
+            f"- If a newer `{project_name}-from-gemini-*.zip` exists, continue from that latest return package instead of `{project_name}-latest.zip`.\n\n"
+            "### 2. Inspect Snapshot Files\n"
+            "- Context metadata is in `.handoff_context/` (`PROJECT_TREE.txt`, `MANIFEST.json`).\n"
+            "- This project is packaged in directory snapshot mode (no Git bundle); edit the extracted project files directly.\n\n"
+            "### 3. Package Your Return Capsule\n"
+            "1. Verify your changes and ensure no secrets (`.env`, private keys, tokens, `.secrets/`) are included.\n"
+            "2. Update `HANDOFF.md` with a summary of changes and package the updated project files + `HANDOFF.md` into:\n"
+            f"   `{project_name}-from-gemini-<YYYYMMDD-HHMMSS>.zip`\n"
+            f"3. Upload `{project_name}-from-gemini-<YYYYMMDD-HHMMSS>.zip` to the same Drive folder "
+            f"(never overwrite `{project_name}-latest.zip` and never delete/trash existing files).\n"
+        )
     return (
         f"# Handoff Capsule — {project_name}\n\n"
         f"- **Project**: `{project_name}`\n"
@@ -466,7 +516,7 @@ def _render_handoff_md(
         "- Context snapshots are in `.handoff_context/` (`PROJECT_TREE.txt`, `GIT_LOG.txt`, `GIT_STATUS.txt`, `MANIFEST.json`).\n\n"
         "### 3. Commit & Package Your Return Capsule\n"
         "1. Commit your changes on a branch inside `workspace` (`git add -A && git commit -m \"...\"`).\n"
-        "2. Create `return.bundle` (`git bundle create return.bundle HEAD`).\n"
+        "2. Create `return.bundle` (`git bundle create ../return.bundle HEAD`).\n"
         "3. Package `return.bundle` (or edited workspace files in snapshot mode) + `HANDOFF.md` into:\n"
         f"   `{project_name}-from-gemini-<YYYYMMDD-HHMMSS>.zip`\n"
         f"4. Upload `{project_name}-from-gemini-<YYYYMMDD-HHMMSS>.zip` to the same Drive folder "
@@ -490,6 +540,69 @@ def _atomic_write_zip(dest_zip: Path, staging_files: list[tuple[Path, str]]) -> 
             except OSError:
                 pass
     return dest
+
+
+def _scan_committed_tree_paths(
+    wt_path: Path,
+    *,
+    bundle_all_branches: bool,
+    existing_paths: set[str],
+    extra_refs: Sequence[str] = (),
+) -> list[SecurityFinding]:
+    """Scan committed Git trees (`HEAD`, `refs/heads/*` when bundle_all_branches=True, never `refs/stash`)."""
+    refs_to_check: list[str] = ["HEAD"]
+    if bundle_all_branches:
+        ref_proc = _run_git_text(
+            ["-C", str(wt_path), "for-each-ref", "--format=%(objectname)", "refs/heads"]
+        )
+        if ref_proc.returncode == 0:
+            for line in (ref_proc.stdout or "").splitlines():
+                oid = line.strip()
+                if oid and oid not in refs_to_check:
+                    refs_to_check.append(oid)
+    for extra_ref in extra_refs:
+        cleaned_ref = (extra_ref or "").strip()
+        if cleaned_ref and not cleaned_ref.startswith("-") and cleaned_ref not in refs_to_check:
+            refs_to_check.append(cleaned_ref)
+
+    seen_paths = set(existing_paths)
+    extra_findings: list[SecurityFinding] = []
+    for ref_tok in refs_to_check:
+        ls_proc = _run_git(
+            [
+                "-C",
+                str(wt_path),
+                "-c",
+                "core.quotepath=false",
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--end-of-options",
+                ref_tok,
+            ]
+        )
+        if ls_proc.returncode != 0:
+            continue
+        for raw_entry in ls_proc.stdout.split(b"\x00"):
+            if not raw_entry:
+                continue
+            rel_posix = raw_entry.decode("utf-8", errors="surrogateescape").replace("\\", "/").strip("/")
+            if not rel_posix or rel_posix in seen_paths:
+                continue
+            blocked, reason = is_blocked_sensitive_path(rel_posix)
+            if blocked:
+                seen_paths.add(rel_posix)
+                extra_findings.append(
+                    SecurityFinding(
+                        path=rel_posix,
+                        rule="blocked_filename",
+                        reason=f"{reason} (committed in Git history)",
+                        line=None,
+                        snippet="",
+                    )
+                )
+    return extra_findings
 
 
 def build_capsule(
@@ -518,6 +631,16 @@ def build_capsule(
 
     files = collect_project_files(wt_path, effective_excludes)
     findings: list[SecurityFinding] = scan_sensitive_files(files, wt_path, effective_excludes)
+    if git_mode:
+        head_chk = _run_git_text(["-C", str(wt_path), "rev-parse", "--verify", "HEAD"])
+        if head_chk.returncode == 0:
+            findings.extend(
+                _scan_committed_tree_paths(
+                    wt_path,
+                    bundle_all_branches=bundle_all_branches,
+                    existing_paths={f.path for f in findings},
+                )
+            )
     if findings:
         raise SecurityError(
             ErrorCode.SECURITY_BLOCKED,
@@ -529,7 +652,7 @@ def build_capsule(
     created_at = utc_now_iso()
     ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
-    tmp_stage = Path(tempfile.mkdtemp(prefix="ach_cap_"))
+    tmp_stage = Path(tempfile.mkdtemp(prefix="acsync_cap_"))
     temp_wip_ref = ""
 
     try:
@@ -583,7 +706,9 @@ def build_capsule(
 
             bundle_path = tmp_stage / "repo.bundle"
             if bundle_all_branches and has_commits:
-                bundle_refs = ["--all", "HEAD"]
+                bundle_refs = ["--branches", "HEAD"]
+                if temp_wip_ref:
+                    bundle_refs.append(temp_wip_ref)
             elif has_commits:
                 bundle_refs = ["HEAD"]
                 if branch_ref and branch_ref not in bundle_refs:
@@ -592,6 +717,20 @@ def build_capsule(
                     bundle_refs.append(temp_wip_ref)
             else:
                 bundle_refs = [temp_wip_ref]
+
+            if temp_wip_ref:
+                wip_tree_findings = _scan_committed_tree_paths(
+                    wt_path,
+                    bundle_all_branches=False,
+                    existing_paths=set(),
+                    extra_refs=[temp_wip_ref],
+                )
+                if wip_tree_findings:
+                    raise SecurityError(
+                        ErrorCode.SECURITY_BLOCKED,
+                        f"Security scan blocked packaging ({len(wip_tree_findings)} finding(s))",
+                        wip_tree_findings,
+                    )
 
             bundle_proc = _run_git_text(
                 ["-C", str(wt_path), "bundle", "create", str(bundle_path), *bundle_refs]
@@ -750,8 +889,13 @@ def select_pending_return_files(files: Sequence[DriveFile], project_name: str) -
     for df in files:
         if df.is_folder:
             continue
-        name = (df.name or "").strip()
+        raw_name = df.name or ""
+        if any(ord(ch) < 32 for ch in raw_name):
+            continue
+        name = raw_name.strip()
         if not name or name.startswith("."):
+            continue
+        if "/" in name or "\\" in name or ".." in name or ":" in name:
             continue
         name_lower = name.lower()
         if name_lower == latest_lower:
@@ -961,16 +1105,82 @@ def _sanitize_branch_segment(name: str) -> str:
 
 
 def _allocate_unique_branch(repo_root: Path, base_branch: str) -> str:
-    candidate = base_branch
+    effective_base = base_branch
+    if "/" in effective_base:
+        parts = effective_base.split("/")
+        for depth in range(1, len(parts)):
+            prefix = "/".join(parts[:depth])
+            conflict_proc = _run_git_text(
+                ["-C", str(repo_root), "show-ref", "--verify", f"refs/heads/{prefix}"]
+            )
+            if conflict_proc.returncode == 0:
+                effective_base = effective_base.replace("/", "-")
+                break
+
+    candidate = effective_base
     idx = 2
     while True:
         proc = _run_git_text(
             ["-C", str(repo_root), "show-ref", "--verify", f"refs/heads/{candidate}"]
         )
-        if proc.returncode != 0:
+        sub_proc = _run_git_text(
+            ["-C", str(repo_root), "for-each-ref", "--count=1", f"refs/heads/{candidate}/"]
+        )
+        if proc.returncode != 0 and not (sub_proc.stdout or "").strip():
             return candidate
-        candidate = f"{base_branch}-{idx}"
+        candidate = f"{effective_base}-{idx}"
         idx += 1
+
+
+def _verify_no_forbidden_git_modes(
+    repo_dir: Path,
+    ref_or_sha: str,
+    *,
+    bundle_label: str = "",
+) -> None:
+    """Reject symlinks (120000) and submodules/gitlinks (160000) in incoming bundle trees."""
+    proc = _run_git(
+        [
+            "-C",
+            str(repo_dir),
+            "-c",
+            "core.quotepath=false",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--end-of-options",
+            ref_or_sha,
+        ]
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise CapsuleError(
+            ErrorCode.GIT_ERROR,
+            f"git ls-tree failed for '{ref_or_sha}': {err}",
+            details={"ref": ref_or_sha},
+        )
+
+    label_part = f" '{bundle_label}'" if bundle_label else ""
+    for raw_entry in proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        header_bytes, sep, path_bytes = raw_entry.partition(b"\t")
+        if not sep:
+            continue
+        mode_str = header_bytes.decode("ascii", errors="replace").split(" ", 1)[0].strip()
+        entry_path = path_bytes.decode("utf-8", errors="replace")
+        if mode_str == "120000":
+            raise CapsuleError(
+                ErrorCode.SECURITY_BLOCKED,
+                f"Return bundle{label_part} contains forbidden symlink entry: '{entry_path}'",
+                details={"mode": "120000", "path": entry_path, "reason": "symlink_in_bundle"},
+            )
+        if mode_str == "160000":
+            raise CapsuleError(
+                ErrorCode.SECURITY_BLOCKED,
+                f"Return bundle{label_part} contains forbidden submodule/gitlink entry: '{entry_path}'",
+                details={"mode": "160000", "path": entry_path, "reason": "submodule_in_bundle"},
+            )
 
 
 def _compute_git_summary(repo_root: Path, base_commit: str, target_ref: str) -> WorktreeSummary:
@@ -1056,7 +1266,6 @@ def _copy_sanitized_snapshot_files(
     copied: list[Path] = []
     src_resolved = src_root.resolve()
     dest_resolved = dest_root.resolve()
-    has_ctx = (src_resolved / ".handoff_context").exists()
 
     for dirpath, dirnames, filenames in os.walk(src_resolved, topdown=True, followlinks=False):
         current = Path(dirpath)
@@ -1079,7 +1288,7 @@ def _copy_sanitized_snapshot_files(
             if any(part.lower() in _IGNORED_SNAPSHOT_PARTS_LOWER for part in rel_obj.parts):
                 continue
             rel_path = rel_obj.as_posix()
-            if skip_generated_handoff and has_ctx and rel_path == "HANDOFF.md":
+            if skip_generated_handoff and rel_path == "HANDOFF.md":
                 continue
             if rel_path.lower().endswith(".bundle"):
                 continue
@@ -1130,7 +1339,8 @@ def _try_chain_pending_worktree(
             continue
 
         ff_proc = _run_git_text(
-            ["-C", str(wt_path), "merge", "--ff-only", "--end-of-options", incoming_sha]
+            ["-C", str(wt_path), *_git_safe_config_args(), "merge", "--ff-only", "--end-of-options", incoming_sha],
+            env=_git_identity_env(wt_path),
         )
         if ff_proc.returncode != 0:
             continue
@@ -1238,6 +1448,12 @@ def land_return_capsule(
                         f"Failed to resolve fetched staging ref '{staging_ref}'",
                     )
                 incoming_sha = (sha_proc.stdout or "").strip()
+
+                _verify_no_forbidden_git_modes(
+                    repo_root,
+                    incoming_sha,
+                    bundle_label=bundle_name or inspection.bundle_path.name,
+                )
 
                 if has_commits:
                     mb_proc = _run_git_text(
@@ -1377,6 +1593,7 @@ def land_return_capsule(
                             "-C",
                             str(created.path),
                             "commit",
+                            "--no-verify",
                             "-m",
                             f"Apply Gemini snapshot ({bundle_name or ts_slug})",
                         ],
@@ -1426,14 +1643,36 @@ def land_return_capsule(
             skip_generated_handoff=True,
         )
         if inspection.mode == "git-bundle" and inspection.bundle_path is not None:
-            clone_target = target_dir / "repo"
-            clone_proc = _run_git_text(
-                ["clone", "--end-of-options", str(inspection.bundle_path), str(clone_target)]
-            )
-            if clone_proc.returncode == 0:
-                copied_count = sum(1 for p in clone_target.rglob("*") if p.is_file() and ".git" not in p.parts)
-            else:
-                copied_count = len(copied)
+            with tempfile.TemporaryDirectory(prefix="acsync_clone_") as tmp_clone_parent:
+                tmp_clone = Path(tmp_clone_parent) / "clone"
+                clone_proc = _run_git_text(
+                    [
+                        *_git_safe_config_args(),
+                        "clone",
+                        "--end-of-options",
+                        str(inspection.bundle_path),
+                        str(tmp_clone),
+                    ]
+                )
+                if clone_proc.returncode != 0:
+                    err = (clone_proc.stderr or clone_proc.stdout or "").strip()
+                    raise CapsuleError(
+                        ErrorCode.GIT_ERROR,
+                        f"git clone from return bundle failed: {err}",
+                        details={"bundle": str(inspection.bundle_path)},
+                    )
+                _verify_no_forbidden_git_modes(
+                    tmp_clone,
+                    "HEAD",
+                    bundle_label=bundle_name or inspection.bundle_path.name,
+                )
+                cloned_copied = _copy_sanitized_snapshot_files(
+                    tmp_clone,
+                    target_dir,
+                    skip_generated_handoff=True,
+                )
+            all_copied = {p.resolve() for p in copied} | {p.resolve() for p in cloned_copied}
+            copied_count = len(all_copied)
         else:
             copied_count = len(copied)
 

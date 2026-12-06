@@ -9,29 +9,45 @@ import configparser
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Callable, Iterator, Iterable, Mapping
 
+import antigravity_chrome_sync.config_store as _config_store
 from antigravity_chrome_sync.config_store import (
+    file_lock,
+    is_source_checkout,
     load_json_dict,
     resolve_data_dir,
     resolve_default_rclone_conf,
     resolve_default_rclone_exe,
     resolve_repo_root,
 )
-from antigravity_chrome_sync.models import Config, redact_secrets
+from antigravity_chrome_sync.models import Config, ErrorCode, redact_secrets
 from antigravity_chrome_sync.proxy_env import (
     DEFAULT_PROXY_URL,
     build_proxy_env as _build_proxy_env,
     detect_env_proxy,
 )
 
-PROJECT_ROOT = resolve_repo_root()
+
+_detect_source_root = _config_store.detect_source_root
+_normalize_effective_repo_root = _config_store.normalize_effective_repo_root
+_rclone_conf_lock = _config_store.rclone_conf_lock
+_atomic_write_private_file = _config_store.atomic_write_private_text
+_is_default_bundled_rclone_path = _config_store.is_default_bundled_rclone_path
+_which_system_rclone = _config_store.which_system_rclone
+
+
+_DEFAULT_PROJECT_ROOT: Path | None = _detect_source_root()
+PROJECT_ROOT: Path | None = _DEFAULT_PROJECT_ROOT
 REMOTE_NAME = "gdrive_master"
 
 
@@ -95,80 +111,68 @@ def write_rclone_config(
     """Atomically write master Drive section to rclone.conf while preserving other sections."""
     cid, csec = validate_oauth_pair(client_id, client_secret)
     target = Path(rclone_conf)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    parent_existed = target.parent.exists()
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt" and (not parent_existed or target.parent.name in {"secrets", ".secrets"}):
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
 
-    cp = configparser.ConfigParser(interpolation=None)
-    cp.optionxform = str
-    if target.exists():
-        cp.read(target, encoding="utf-8")
+    with _rclone_conf_lock(target):
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.optionxform = str
+        if target.exists():
+            cp.read(target, encoding="utf-8")
 
-    if not cp.has_section(remote_name):
-        cp.add_section(remote_name)
+        if not cp.has_section(remote_name):
+            cp.add_section(remote_name)
 
-    cp.set(remote_name, "type", "drive")
-    cp.set(remote_name, "scope", "drive")
-    if cid and csec:
-        cp.set(remote_name, "client_id", cid)
-        cp.set(remote_name, "client_secret", csec)
-    else:
-        cp.remove_option(remote_name, "client_id")
-        cp.remove_option(remote_name, "client_secret")
-    cp.set(remote_name, "token", token_str)
+        cp.set(remote_name, "type", "drive")
+        cp.set(remote_name, "scope", "drive")
+        if cid and csec:
+            cp.set(remote_name, "client_id", cid)
+            cp.set(remote_name, "client_secret", csec)
+        else:
+            cp.remove_option(remote_name, "client_id")
+            cp.remove_option(remote_name, "client_secret")
+        cp.set(remote_name, "token", token_str)
 
-    buf = io.StringIO()
-    cp.write(buf, space_around_delimiters=True)
-    rendered = buf.getvalue()
+        buf = io.StringIO()
+        cp.write(buf, space_around_delimiters=True)
+        rendered = buf.getvalue()
+        _atomic_write_private_file(target, rendered)
 
-    tmp_path = target.parent / f".{target.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+def _resolve_rclone_binary(
+    raw_value: str | Path | None,
+    repo_root: Path | None,
+    *,
+    explicit: bool = False,
+    data_dir: Path | None = None,
+) -> Path | None:
+    return _config_store.resolve_rclone_exe(
+        raw_value,
+        repo_root,
+        data_dir=data_dir,
+        explicit=explicit,
+    )
+
+
+_LOCAL_AUTH_URL_RE = re.compile(
+    r"https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d+/[^\s\"'<>]*"
+)
+
+
+def _resolve_auth_timeout_sec() -> float:
+    raw = os.environ.get("ACSYNC_AUTH_TIMEOUT_SEC", "300").strip()
+    if not raw:
+        return 300.0
     try:
-        with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(rendered)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if os.name != "nt":
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-        for attempt in range(6):
-            try:
-                os.replace(tmp_path, target)
-                return
-            except OSError:
-                if attempt >= 5:
-                    raise
-                time.sleep(0.1 * (attempt + 1))
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-
-
-def _resolve_rclone_binary(raw_value: str | Path | None, repo_root: Path) -> Path | None:
-    if raw_value is not None and str(raw_value).strip():
-        text = str(raw_value).strip()
-        candidate = Path(text).expanduser()
-        if candidate.is_absolute():
-            return candidate.resolve() if candidate.is_file() else None
-        if "/" in text or "\\" in text:
-            rel = (repo_root / candidate).resolve()
-            return rel if rel.is_file() else None
-        which_hit = shutil.which(text)
-        if which_hit:
-            return Path(which_hit).resolve(strict=False)
-        rel = (repo_root / candidate).resolve()
-        return rel if rel.is_file() else None
-
-    default_exe = resolve_default_rclone_exe(repo_root)
-    def_path = Path(default_exe).expanduser()
-    if def_path.is_absolute() and def_path.is_file():
-        return def_path.resolve()
-    which_hit = shutil.which(default_exe) or shutil.which("rclone")
-    if which_hit:
-        return Path(which_hit).resolve(strict=False)
-    return None
+        parsed = float(raw)
+    except ValueError:
+        return 300.0
+    return max(0.05, parsed)
 
 
 def run_authorize(
@@ -178,8 +182,17 @@ def run_authorize(
     client_id: str = "",
     client_secret: str = "",
     open_browser: bool = False,
+    timeout_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
+    on_auth_url: Callable[[str], None] | None = None,
+    on_callback_received: Callable[[], None] | None = None,
+    out_stream: Any = None,
 ) -> list[str]:
     """Run rclone authorize drive, print callback URL, and capture token lines without echoing."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Google Drive sign-in was cancelled.")
+
+    stream = sys.stdout if out_stream is None else out_stream
     cid, csec = validate_oauth_pair(client_id, client_secret)
     exe_str = str(rclone_exe)
     extra_flags = [] if open_browser else ["--auth-no-open-browser"]
@@ -197,11 +210,13 @@ def run_authorize(
         cmd = [exe_str, "authorize", "drive", *extra_flags]
         display_cmd = cmd
 
-    print(f"[INFO] Starting Google Drive OAuth listener: {' '.join(display_cmd)}", flush=True)
+    print(f"[INFO] Starting Google Drive OAuth listener: {' '.join(display_cmd)}", file=stream, flush=True)
 
+    effective_timeout = _resolve_auth_timeout_sec() if timeout_sec is None else max(0.05, float(timeout_sec))
     extra_secrets: tuple[str, ...] = (csec,) if csec else ()
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -213,24 +228,94 @@ def run_authorize(
 
     secret_lines: list[str] = []
     capturing_secret = False
+    timed_out = threading.Event()
+    cancelled = threading.Event()
+    done_event = threading.Event()
 
-    if proc.stdout is not None:
-        for raw_line in proc.stdout:
-            line = raw_line.rstrip("\r\n")
-            if "Paste the following into your remote machine --->" in line:
-                capturing_secret = True
-                print("[INFO] Browser callback received; persisting encrypted token locally...", flush=True)
-                continue
-            if "<---End paste" in line:
-                capturing_secret = False
-                continue
+    def _kill_proc() -> None:
+        kill_fn = getattr(proc, "kill", None)
+        if callable(kill_fn):
+            try:
+                kill_fn()
+            except OSError:
+                pass
 
-            if capturing_secret:
-                secret_lines.append(line)
-            else:
-                print(redact_secrets(line, extra_secrets), flush=True)
+    def _on_timeout() -> None:
+        timed_out.set()
+        _kill_proc()
 
-    returncode = proc.wait()
+    timer = threading.Timer(effective_timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    if cancel_event is not None:
+        def _watch_cancel() -> None:
+            while not done_event.wait(0.1):
+                if cancel_event.is_set():
+                    cancelled.set()
+                    _kill_proc()
+                    break
+
+        watcher = threading.Thread(target=_watch_cancel, daemon=True)
+        watcher.start()
+
+    try:
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if "Paste the following into your remote machine --->" in line:
+                    capturing_secret = True
+                    if on_callback_received is not None:
+                        try:
+                            on_callback_received()
+                        except Exception:
+                            pass
+                    print(
+                        "[INFO] Browser callback received; persisting encrypted token locally...",
+                        file=stream,
+                        flush=True,
+                    )
+                    continue
+                if "<---End paste" in line:
+                    capturing_secret = False
+                    if secret_lines:
+                        # Stop reading immediately so grandchild browser processes holding
+                        # inherited pipe handles on Windows cannot block EOF after token output.
+                        break
+                    continue
+
+                if capturing_secret:
+                    secret_lines.append(line)
+                else:
+                    if on_auth_url is not None:
+                        url_match = _LOCAL_AUTH_URL_RE.search(line)
+                        if url_match:
+                            try:
+                                on_auth_url(url_match.group(0))
+                            except Exception:
+                                pass
+                    print(redact_secrets(line, extra_secrets), file=stream, flush=True)
+
+        wait_limit = min(effective_timeout, 10.0) if secret_lines else effective_timeout
+        try:
+            returncode = proc.wait(timeout=wait_limit)
+        except TypeError:
+            returncode = proc.wait()
+    finally:
+        done_event.set()
+        timer.cancel()
+        if getattr(proc, "stdout", None) is not None:
+            try:
+                proc.stdout.close()  # type: ignore[union-attr]
+            except Exception:
+                pass
+
+    if cancelled.is_set() or (cancel_event is not None and cancel_event.is_set()):
+        raise RuntimeError("Google Drive sign-in was cancelled.")
+
+    if timed_out.is_set():
+        raise TimeoutError(f"rclone authorize timed out after {effective_timeout:g}s")
+
     if returncode != 0:
         raise RuntimeError(f"rclone authorize exited with status {returncode}")
 
@@ -243,22 +328,26 @@ def verify_master_drive(
     rclone_exe: Path,
     rclone_conf: Path,
     remote_name: str = REMOTE_NAME,
+    out_stream: Any = None,
 ) -> str:
     """Run rclone about to verify master Drive connectivity and return summary text."""
+    stream = sys.stdout if out_stream is None else out_stream
     cmd = [str(rclone_exe), "--config", str(rclone_conf), "about", f"{remote_name}:"]
     result = subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         env=dict(env),
+        timeout=30.0,
         check=True,
     )
     summary = redact_secrets(result.stdout.strip())
-    print(f"[AUTH_SUCCESS] Master Google Drive authorized and saved to {rclone_conf}", flush=True)
+    print(f"[AUTH_SUCCESS] Master Google Drive authorized and saved to {rclone_conf}", file=stream, flush=True)
     if summary:
-        print(summary, flush=True)
+        print(summary, file=stream, flush=True)
     return summary
 
 
@@ -282,7 +371,7 @@ def _load_optional_config(
     *,
     config_path: Path | None,
     data_dir: Path | None,
-    repo_root: Path = PROJECT_ROOT,
+    repo_root: Path | None = None,
 ) -> tuple[dict[str, object] | None, Config | None]:
     if config_path is not None:
         explicit_path = config_path.expanduser().resolve()
@@ -314,8 +403,27 @@ def _resolve_config_path_val(raw_value: str, base_dir: Path) -> Path:
     return candidate.resolve()
 
 
-def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int:
-    effective_root = resolve_repo_root(repo_root) if repo_root is not None else PROJECT_ROOT
+def _resolve_effective_auth_root(repo_root: Path | None) -> Path | None:
+    if repo_root is not None:
+        return _normalize_effective_repo_root(repo_root)
+    if PROJECT_ROOT != _DEFAULT_PROJECT_ROOT:
+        return resolve_repo_root(PROJECT_ROOT) if PROJECT_ROOT is not None else None
+    return _detect_source_root()
+
+
+def run_auth_flow(
+    argv: list[str] | None = None,
+    *,
+    repo_root: Path | None = None,
+    cancel_event: threading.Event | None = None,
+    timeout_sec: float | None = None,
+    on_auth_url: Callable[[str], None] | None = None,
+    on_callback_received: Callable[[], None] | None = None,
+    out_stream: Any = None,
+    err_stream: Any = None,
+) -> tuple[int, ErrorCode | None]:
+    effective_root = _resolve_effective_auth_root(repo_root)
+    err_out = sys.stderr if err_stream is None else err_stream
     args = parse_args(argv)
     known_secrets: list[str] = []
     if args.client_secret:
@@ -343,30 +451,44 @@ def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int
         if client_secret:
             known_secrets.append(client_secret)
 
+        explicit_exe = args.rclone_exe is not None
         raw_rclone_exe: str | Path | None
-        if args.rclone_exe is not None:
+        if explicit_exe:
             raw_rclone_exe = args.rclone_exe
         elif cfg and cfg.rclone_exe.strip():
             raw_rclone_exe = cfg.rclone_exe.strip()
         else:
             raw_rclone_exe = None
 
-        rclone_exe = _resolve_rclone_binary(raw_rclone_exe, effective_root)
+        resolved_data = resolve_data_dir(args.data_dir, repo_root=effective_root)
+        rclone_exe = _resolve_rclone_binary(
+            raw_rclone_exe,
+            effective_root,
+            explicit=explicit_exe,
+            data_dir=resolved_data,
+        )
         if rclone_exe is None or not rclone_exe.is_file():
             hint = str(raw_rclone_exe or "rclone")
             print(
-                f"[ERROR] rclone executable not found ({hint}). Install rclone (e.g. winget install Rclone.Rclone / brew install rclone) or pass --rclone-exe.",
-                file=sys.stderr,
+                f"[ERROR] rclone executable not found ({hint}). Run 'acsync install-rclone' (or 'winget install Rclone.Rclone' / 'brew install rclone').",
+                file=err_out,
                 flush=True,
             )
-            return 1
-
-        resolved_data = resolve_data_dir(args.data_dir, repo_root=effective_root)
+            return 1, ErrorCode.RCLONE_NOT_FOUND
+        conf_base_dir = (
+            effective_root
+            if effective_root is not None
+            else (
+                args.config.expanduser().resolve().parent
+                if args.config is not None
+                else resolved_data
+            )
+        )
         rclone_conf = (
             args.rclone_conf.expanduser().resolve()
             if args.rclone_conf is not None
             else (
-                _resolve_config_path_val(cfg.rclone_conf, effective_root)
+                _resolve_config_path_val(cfg.rclone_conf, conf_base_dir)
                 if (cfg and cfg.rclone_conf.strip())
                 else resolve_default_rclone_conf(data_dir=resolved_data, repo_root=effective_root)
             )
@@ -391,6 +513,11 @@ def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int
             client_id=client_id,
             client_secret=client_secret,
             open_browser=bool(args.open_browser),
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+            on_auth_url=on_auth_url,
+            on_callback_received=on_callback_received,
+            out_stream=out_stream,
         )
         known_secrets.extend(line.strip() for line in secret_lines if line.strip())
         token_str = decode_rclone_token(secret_lines)
@@ -408,11 +535,17 @@ def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int
             rclone_exe=rclone_exe,
             rclone_conf=rclone_conf,
             remote_name=remote_name,
+            out_stream=out_stream,
         )
     except Exception as exc:
-        print(f"[ERROR] Master Drive authorization failed: {_scrub_error(exc, known_secrets)}", file=sys.stderr, flush=True)
-        return 1
-    return 0
+        print(f"[ERROR] Master Drive authorization failed: {_scrub_error(exc, known_secrets)}", file=err_out, flush=True)
+        return 1, ErrorCode.AUTH_ERROR
+    return 0, None
+
+
+def main(argv: list[str] | None = None, *, repo_root: Path | None = None) -> int:
+    rc, _ = run_auth_flow(argv, repo_root=repo_root)
+    return rc
 
 
 if __name__ == "__main__":

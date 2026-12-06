@@ -31,11 +31,18 @@ def test_help_works_in_human_and_json_modes(monkeypatch: pytest.MonkeyPatch) -> 
     assert "acsync" in out
     assert "push" in out
     assert "doctor" in out
+    assert "contractVersion" not in out
     assert err == ""
+
+    rc_ver, out_ver, err_ver = _run_cli_capture(["--version"], monkeypatch)
+    assert rc_ver == 0
+    assert out_ver.strip().startswith("acsync ")
+    assert err_ver == ""
 
     rc_sub, out_sub, _ = _run_cli_capture(["push", "--help"], monkeypatch)
     assert rc_sub == 0
     assert "--project" in out_sub
+    assert "--lang" in out_sub
 
     rc_json, out_json, _ = _run_cli_capture(["--help", "--json"], monkeypatch)
     assert rc_json == 0
@@ -143,3 +150,29 @@ def test_render_relay_prompt_validation() -> None:
         render_relay_prompt(project_name="   ")
     with pytest.raises(ValueError):
         render_relay_prompt(project_name="demo", lang="fr")
+
+
+def test_human_daemon_already_running_and_was_running_messages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "human_daemon_rt"
+    monkeypatch.setattr(
+        cli_mod,
+        "start_daemon",
+        lambda **_kw: {"running": True, "already_running": True, "pid": 12345, "poll_interval_sec": 10},
+    )
+    rc_start, out_start, _ = _run_cli_capture(["--data-dir", str(data_dir), "daemon", "start"], monkeypatch)
+    assert rc_start == 0
+    assert "already running" in out_start
+    assert "12345" in out_start
+
+    monkeypatch.setattr(
+        cli_mod,
+        "stop_daemon",
+        lambda **_kw: {"running": False, "was_running": False, "stopped": False, "already_stopped": True},
+    )
+    rc_stop, out_stop, _ = _run_cli_capture(["--data-dir", str(data_dir), "daemon", "stop"], monkeypatch)
+    assert rc_stop == 0
+    assert "was_running=False" in out_stop
+

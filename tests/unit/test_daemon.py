@@ -141,3 +141,68 @@ def test_run_daemon_loop_records_poll_and_survives_errors(tmp_path: Path) -> Non
     assert final_st.last_poll_at != ""
     assert final_st.last_error == ""  # 2nd iteration succeeded and cleared error
     assert (data_dir / "daemon.json").is_file()
+
+
+def test_daemon_instance_lock_was_running_pid_reuse_guard_and_log_rotation(tmp_path: Path) -> None:
+    from antigravity_chrome_sync.daemon import _is_daemon_lock_held, _rotate_stderr_log_if_needed
+
+    data_dir = tmp_path / "runtime_lock_guard"
+    data_dir.mkdir()
+    save_config(data_dir / "config.json", Config(daemon=DaemonConfig(poll_interval_sec=15)))
+
+    # 1. Recycled live PID (our own test runner PID!) without .daemon.instance.lock must NOT be killed or treated as running
+    save_daemon_status(
+        data_dir / "daemon.json",
+        DaemonStatus(
+            pid=os.getpid(),
+            started_at="2026-12-05T00:00:00Z",
+            poll_interval_sec=15,
+            create_time_ns=12345,  # mismatched creation timestamp
+        ),
+    )
+    assert _is_daemon_lock_held(data_dir) is False
+    st_recycled = get_daemon_status(data_dir)
+    assert st_recycled["running"] is False
+    assert st_recycled["stale_pid_cleared"] is True
+    assert load_daemon_status(data_dir / "daemon.json").pid == 0
+
+    # Seed again with create_time_ns=0 and call stop_daemon -> must NOT kill current process and returns was_running=False
+    save_daemon_status(
+        data_dir / "daemon.json",
+        DaemonStatus(pid=os.getpid(), started_at="2026-12-05T00:00:00Z", create_time_ns=0),
+    )
+    stop_recycled = stop_daemon(data_dir, timeout_sec=0.5)
+    assert stop_recycled["was_running"] is False
+    assert stop_recycled["stopped"] is False
+    assert stop_recycled["stale_cleaned"] is True
+
+    # 2. Log rotation when daemon.stderr.log exceeds cap
+    stderr_log = data_dir / "daemon.stderr.log"
+    stderr_log.write_bytes(b"X" * 2048)
+    _rotate_stderr_log_if_needed(stderr_log, max_bytes=1024)
+    assert not stderr_log.exists()
+    assert (data_dir / "daemon.stderr.log.1").is_file()
+    assert (data_dir / "daemon.stderr.log.1").stat().st_size == 2048
+
+    # 3. Live daemon holds .daemon.instance.lock, records create_time_ns & poll_interval_sec, and stop_daemon sets was_running=True
+    spawned_pid = 0
+    try:
+        started = start_daemon(data_dir, interval_sec=7)
+        spawned_pid = int(started["pid"])
+        assert _is_daemon_lock_held(data_dir) is True
+        st_live = get_daemon_status(data_dir)
+        assert st_live["running"] is True
+        assert st_live["poll_interval_sec"] == 7
+        loaded_dm = load_daemon_status(data_dir / "daemon.json")
+        assert loaded_dm.poll_interval_sec == 7
+        if os.name == "nt":
+            assert loaded_dm.create_time_ns > 0
+
+        stopped = stop_daemon(data_dir, timeout_sec=5.0)
+        assert stopped["was_running"] is True
+        assert stopped["stopped"] is True
+        assert _is_daemon_lock_held(data_dir) is False
+    finally:
+        if spawned_pid and is_pid_alive(spawned_pid):
+            stop_daemon(data_dir, timeout_sec=3.0)
+

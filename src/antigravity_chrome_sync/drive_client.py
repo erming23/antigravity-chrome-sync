@@ -1,4 +1,4 @@
-"""Google Drive REST API v3 and rclone cloud channel client (pure Python 3.12 stdlib)."""
+"""Google Drive REST API v3 and rclone cloud channel client (Python 3.10+ standard library)."""
 
 from __future__ import annotations
 
@@ -18,12 +18,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
-from antigravity_chrome_sync.config_store import resolve_default_rclone_exe, resolve_repo_root
+import antigravity_chrome_sync.config_store as _config_store
+from antigravity_chrome_sync.config_store import (
+    file_lock,
+    is_source_checkout,
+    resolve_data_dir,
+    resolve_default_rclone_exe,
+    resolve_repo_root,
+)
 from antigravity_chrome_sync.models import (
     Config,
     ErrorCode,
@@ -240,6 +248,13 @@ def _get_header_ci(headers: Mapping[str, str], name: str) -> str:
     return ""
 
 
+_detect_source_root = _config_store.detect_source_root
+_normalize_effective_repo_root = _config_store.normalize_effective_repo_root
+_is_default_bundled_rclone_path = _config_store.is_default_bundled_rclone_path
+_which_system_rclone = _config_store.which_system_rclone
+_rclone_conf_lock = _config_store.rclone_conf_lock
+
+
 class DriveClient:
     """Google Drive REST API v3 & rclone transport client."""
 
@@ -250,6 +265,7 @@ class DriveClient:
         logger: StderrLogger | None = None,
         *,
         repo_root: Path | None = None,
+        data_dir: Path | None = None,
         drive_api_base: str = DRIVE_API_BASE,
         drive_upload_base: str = DRIVE_UPLOAD_BASE,
         oauth_token_url: str = OAUTH2_TOKEN_URL,
@@ -259,7 +275,8 @@ class DriveClient:
         self.config = config
         self.proxy_url = config.proxy_url if proxy_url is None else proxy_url
         self.logger = logger if logger is not None else StderrLogger(component="drive_client")
-        self.repo_root = resolve_repo_root(repo_root)
+        self.repo_root = _normalize_effective_repo_root(repo_root)
+        self._data_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
         self.drive_api_base = drive_api_base.rstrip("/")
         self.drive_upload_base = drive_upload_base.rstrip("/")
         self.oauth_token_url = oauth_token_url
@@ -273,28 +290,65 @@ class DriveClient:
         self._rclone_conf_path = self._resolve_optional_path(config.rclone_conf)
         self._rclone_exe_path = self._resolve_rclone_executable(config.rclone_exe)
 
+    def _fallback_base_dir(self) -> Path:
+        if self.repo_root is not None:
+            return self.repo_root
+        if self._data_dir is not None:
+            return self._data_dir
+        return resolve_data_dir(None, repo_root=None)
+
     def _resolve_rclone_executable(self, raw_exe: str) -> Path:
+        exe_name = "rclone.exe" if os.name == "nt" else "rclone"
+        managed_cand = (
+            (self._data_dir / "bin" / exe_name).resolve(strict=False)
+            if self._data_dir is not None
+            else None
+        )
         stripped = (raw_exe or "").strip()
         if stripped:
             candidate = Path(stripped).expanduser()
             if candidate.is_absolute():
                 if candidate.is_file():
                     return candidate.resolve()
-            elif "/" in stripped or "\\" in stripped:
-                rel_candidate = (self.repo_root / candidate).resolve()
-                if rel_candidate.is_file():
-                    return rel_candidate
-            else:
-                found = shutil.which(stripped)
-                if found:
-                    return Path(found).resolve(strict=False)
-                rel_candidate = (self.repo_root / candidate).resolve()
-                if rel_candidate.is_file():
-                    return rel_candidate
-            return (candidate if candidate.is_absolute() else (self.repo_root / candidate)).resolve(strict=False)
+                if _is_default_bundled_rclone_path(stripped):
+                    if managed_cand is not None and managed_cand.is_file():
+                        return managed_cand
+                    sys_hit = _which_system_rclone()
+                    if sys_hit is not None:
+                        return sys_hit
+                return candidate.resolve(strict=False)
+            if "/" in stripped or "\\" in stripped:
+                if self.repo_root is not None:
+                    rel_candidate = (self.repo_root / candidate).resolve()
+                    if rel_candidate.is_file():
+                        return rel_candidate
+                if _is_default_bundled_rclone_path(stripped):
+                    if managed_cand is not None and managed_cand.is_file():
+                        return managed_cand
+                    sys_hit = _which_system_rclone()
+                    if sys_hit is not None:
+                        return sys_hit
+                return (self._fallback_base_dir() / candidate).resolve(strict=False)
 
-        resolved_default = resolve_default_rclone_exe(self.repo_root)
-        return Path(resolved_default).expanduser().resolve(strict=False)
+            found = shutil.which(stripped)
+            if found:
+                return Path(found).resolve(strict=False)
+            if stripped.lower() in {"rclone", "rclone.exe"} and managed_cand is not None and managed_cand.is_file():
+                return managed_cand
+            if self.repo_root is not None:
+                rel_candidate = (self.repo_root / candidate).resolve()
+                if rel_candidate.is_file():
+                    return rel_candidate
+            return (self._fallback_base_dir() / candidate).resolve(strict=False)
+
+        resolved_default = resolve_default_rclone_exe(self.repo_root, data_dir=self._data_dir)
+        default_path = Path(resolved_default).expanduser()
+        if default_path.is_absolute() and default_path.is_file():
+            return default_path.resolve()
+        sys_hit = _which_system_rclone()
+        if sys_hit is not None:
+            return sys_hit
+        return default_path.resolve(strict=False)
 
     def _resolve_optional_path(self, raw_path: str) -> Path | None:
         stripped = (raw_path or "").strip()
@@ -302,7 +356,7 @@ class DriveClient:
             return None
         candidate = Path(stripped).expanduser()
         if not candidate.is_absolute():
-            candidate = self.repo_root / candidate
+            candidate = self._fallback_base_dir() / candidate
         return candidate.resolve()
 
     def _register_secret(self, secret: str) -> None:
@@ -448,25 +502,34 @@ class DriveClient:
         rendered = buf.getvalue()
 
         target = self._rclone_conf_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.parent / f".{target.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-        try:
-            with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
-                fh.write(rendered)
-                fh.flush()
-                os.fsync(fh.fileno())
-            _atomic_replace_with_retry(tmp_path, target)
-        except OSError as exc:
-            raise self._error(
-                ErrorCode.IO_ERROR,
-                f"Failed to atomically persist refreshed token to {target}: {exc}",
-            ) from exc
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        with _rclone_conf_lock(target):
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp_path = target.parent / f".{target.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+            try:
+                fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(rendered)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if os.name != "nt":
+                    os.chmod(tmp_path, 0o600)
+                _atomic_replace_with_retry(tmp_path, target)
+                if os.name != "nt":
+                    try:
+                        os.chmod(target, 0o600)
+                    except OSError:
+                        pass
+            except OSError as exc:
+                raise self._error(
+                    ErrorCode.IO_ERROR,
+                    f"Failed to atomically persist refreshed token to {target}: {exc}",
+                ) from exc
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
 
     def _refresh_via_oauth_http(
         self,
@@ -591,100 +654,102 @@ class DriveClient:
         effective_timeout = self.timeout_sec if timeout is None else timeout
         if self._rclone_conf_path is None:
             raise self._error(ErrorCode.CONFIG_ERROR, "rclone_conf path is not configured")
-        if not self._rclone_conf_path.is_file():
-            raise self._error(
-                ErrorCode.CONFIG_ERROR,
-                f"rclone.conf not found at {self._rclone_conf_path}",
-                details={"rclone_conf": str(self._rclone_conf_path)},
-            )
-        if not self._rclone_exe_path.is_file():
-            raise self._error(
-                ErrorCode.RCLONE_NOT_FOUND,
-                f"rclone executable not found at {self._rclone_exe_path}",
-                details={"rclone_exe": str(self._rclone_exe_path)},
-            )
 
-        remote_name = self._remote_name()
-        cmd = [
-            str(self._rclone_exe_path),
-            "--config",
-            str(self._rclone_conf_path),
-            "lsd",
-            f"{remote_name}:",
-            "--max-depth",
-            "1",
-        ]
-        if self.config.oauth_client.is_configured():
-            csec = self.config.oauth_client.client_secret.strip()
-            self._register_secret(csec)
-            cmd.extend(
-                [
-                    "--drive-client-id",
-                    self.config.oauth_client.client_id.strip(),
-                    "--drive-client-secret",
-                    csec,
-                ]
-            )
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
-                env=self._subprocess_env(),
-                timeout=effective_timeout,
-            )
-        except FileNotFoundError as exc:
-            raise self._error(
-                ErrorCode.RCLONE_NOT_FOUND,
-                f"rclone executable not found: {exc}",
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise self._error(
-                ErrorCode.NETWORK_ERROR,
-                f"rclone token refresh timed out after {effective_timeout}s",
-            ) from exc
-        except OSError as exc:
-            raise self._error(
-                ErrorCode.RCLONE_ERROR,
-                f"Failed to invoke rclone: {exc}",
-            ) from exc
-
-        if proc.returncode != 0:
-            err_text = f"{proc.stderr}\n{proc.stdout}".strip()
-            lowered = err_text.lower()
-            if (
-                "invalid_grant" in lowered
-                or "token has been expired" in lowered
-                or "oauth2: cannot fetch token" in lowered
-            ):
+        with _rclone_conf_lock(self._rclone_conf_path):
+            if not self._rclone_conf_path.is_file():
                 raise self._error(
-                    ErrorCode.TOKEN_EXPIRED,
-                    f"rclone OAuth token expired or revoked: {err_text}",
+                    ErrorCode.CONFIG_ERROR,
+                    f"rclone.conf not found at {self._rclone_conf_path}",
+                    details={"rclone_conf": str(self._rclone_conf_path)},
                 )
-            if any(
-                kw in lowered
-                for kw in ("proxyconnect", "connection refused", "dial tcp", "i/o timeout", "tls handshake timeout")
-            ):
+            if not self._rclone_exe_path.is_file():
+                raise self._error(
+                    ErrorCode.RCLONE_NOT_FOUND,
+                    f"rclone executable not found at {self._rclone_exe_path}",
+                    details={"rclone_exe": str(self._rclone_exe_path)},
+                )
+
+            remote_name = self._remote_name()
+            cmd = [
+                str(self._rclone_exe_path),
+                "--config",
+                str(self._rclone_conf_path),
+                "lsd",
+                f"{remote_name}:",
+                "--max-depth",
+                "1",
+            ]
+            if self.config.oauth_client.is_configured():
+                csec = self.config.oauth_client.client_secret.strip()
+                self._register_secret(csec)
+                cmd.extend(
+                    [
+                        "--drive-client-id",
+                        self.config.oauth_client.client_id.strip(),
+                        "--drive-client-secret",
+                        csec,
+                    ]
+                )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    stdin=subprocess.DEVNULL,
+                    env=self._subprocess_env(),
+                    timeout=effective_timeout,
+                )
+            except FileNotFoundError as exc:
+                raise self._error(
+                    ErrorCode.RCLONE_NOT_FOUND,
+                    f"rclone executable not found: {exc}",
+                ) from exc
+            except subprocess.TimeoutExpired as exc:
                 raise self._error(
                     ErrorCode.NETWORK_ERROR,
-                    f"Network error during rclone refresh: {err_text}",
-                )
-            raise self._error(
-                ErrorCode.RCLONE_ERROR,
-                f"rclone refresh failed (exit {proc.returncode}): {err_text}",
-            )
+                    f"rclone token refresh timed out after {effective_timeout}s",
+                ) from exc
+            except OSError as exc:
+                raise self._error(
+                    ErrorCode.RCLONE_ERROR,
+                    f"Failed to invoke rclone: {exc}",
+                ) from exc
 
-        _, refreshed_token = self._read_rclone_section()
-        access_token = str(refreshed_token.get("access_token", "") or "").strip()
-        if not access_token or self._is_token_expiring(refreshed_token):
-            raise self._error(
-                ErrorCode.TOKEN_EXPIRED,
-                "rclone completed without refreshing expired access_token",
-            )
-        return refreshed_token
+            if proc.returncode != 0:
+                err_text = f"{proc.stderr}\n{proc.stdout}".strip()
+                lowered = err_text.lower()
+                if (
+                    "invalid_grant" in lowered
+                    or "token has been expired" in lowered
+                    or "oauth2: cannot fetch token" in lowered
+                ):
+                    raise self._error(
+                        ErrorCode.TOKEN_EXPIRED,
+                        f"rclone OAuth token expired or revoked: {err_text}",
+                    )
+                if any(
+                    kw in lowered
+                    for kw in ("proxyconnect", "connection refused", "dial tcp", "i/o timeout", "tls handshake timeout")
+                ):
+                    raise self._error(
+                        ErrorCode.NETWORK_ERROR,
+                        f"Network error during rclone refresh: {err_text}",
+                    )
+                raise self._error(
+                    ErrorCode.RCLONE_ERROR,
+                    f"rclone refresh failed (exit {proc.returncode}): {err_text}",
+                )
+
+            _, refreshed_token = self._read_rclone_section()
+            access_token = str(refreshed_token.get("access_token", "") or "").strip()
+            if not access_token or self._is_token_expiring(refreshed_token):
+                raise self._error(
+                    ErrorCode.TOKEN_EXPIRED,
+                    "rclone completed without refreshing expired access_token",
+                )
+            return refreshed_token
 
     def _refresh_access_token(
         self,
@@ -717,7 +782,20 @@ class DriveClient:
     ) -> str:
         cp, token_data = self._read_rclone_section()
         if force_refresh or self._is_token_expiring(token_data):
-            token_data = self._refresh_access_token(cp, token_data, timeout=timeout)
+            if self._rclone_conf_path is None:
+                raise self._error(ErrorCode.CONFIG_ERROR, "rclone_conf path is not configured")
+            prior_access = str(token_data.get("access_token", "") or "").strip()
+            with _rclone_conf_lock(self._rclone_conf_path):
+                cp, latest_token = self._read_rclone_section()
+                latest_access = str(latest_token.get("access_token", "") or "").strip()
+                if (
+                    latest_access
+                    and latest_access != prior_access
+                    and not self._is_token_expiring(latest_token)
+                ):
+                    token_data = latest_token
+                else:
+                    token_data = self._refresh_access_token(cp, latest_token, timeout=timeout)
         access_token = str(token_data.get("access_token", "") or "").strip()
         if not access_token:
             raise self._error(ErrorCode.AUTH_ERROR, "OAuth access_token is empty")
@@ -1312,7 +1390,14 @@ class DriveClient:
             "Resumable upload finished chunks without server completion response",
         )
 
-    def _upload_via_rclone(self, local_path: Path, project_name: str, remote_name: str) -> None:
+    def _upload_via_rclone(
+        self,
+        local_path: Path,
+        project_name: str | None,
+        remote_name: str,
+        *,
+        folder_id: str = "",
+    ) -> None:
         if self._rclone_conf_path is None:
             raise self._error(ErrorCode.CONFIG_ERROR, "rclone_conf path is not configured")
         if not self._rclone_conf_path.is_file():
@@ -1328,26 +1413,39 @@ class DriveClient:
             )
 
         rclone_remote = self._remote_name()
-        root_seg = (self.config.drive_root_folder or "").strip().strip("/")
-        proj_seg = project_name.strip().strip("/")
-        parts = [p for p in (root_seg, proj_seg, remote_name) if p]
-        remote_dst = f"{rclone_remote}:{'/'.join(parts)}"
+        clean_project = (project_name or "").strip().strip("/")
+        clean_folder = (folder_id or "").strip()
 
         cmd = [
             str(self._rclone_exe_path),
             "--config",
             str(self._rclone_conf_path),
-            "copyto",
-            str(local_path),
-            remote_dst,
         ]
+        if not clean_project and clean_folder:
+            cmd.extend(
+                [
+                    "--drive-root-folder-id",
+                    clean_folder,
+                    "copyto",
+                    str(local_path),
+                    f"{rclone_remote}:{remote_name}",
+                ]
+            )
+        else:
+            root_seg = (self.config.drive_root_folder or "").strip().strip("/")
+            parts = [p for p in (root_seg, clean_project, remote_name) if p]
+            remote_dst = f"{rclone_remote}:{'/'.join(parts)}"
+            cmd.extend(["copyto", str(local_path), remote_dst])
+
         if self.config.oauth_client.is_configured():
+            csec = self.config.oauth_client.client_secret.strip()
+            self._register_secret(csec)
             cmd.extend(
                 [
                     "--drive-client-id",
                     self.config.oauth_client.client_id.strip(),
                     "--drive-client-secret",
-                    self.config.oauth_client.client_secret.strip(),
+                    csec,
                 ]
             )
 
@@ -1440,7 +1538,7 @@ class DriveClient:
                 and self.drive_upload_base == DRIVE_UPLOAD_BASE
                 and self._rclone_exe_path.is_file()
             ):
-                self._upload_via_rclone(path, clean_project, clean_name)
+                self._upload_via_rclone(path, clean_project, clean_name, folder_id=clean_folder)
                 try:
                     uploaded_meta = self._find_existing_file_meta_in_folder(clean_folder, clean_name)
                     if uploaded_meta is not None:
@@ -1738,7 +1836,7 @@ class DriveClient:
             try:
                 while True:
                     params: dict[str, Any] = {
-                        "fields": "nextPageToken,permissions(id,type,role,emailAddress)",
+                        "fields": "nextPageToken,permissions(id,type,role,emailAddress,permissionDetails(inherited))",
                         "pageSize": 100,
                     }
                     if page_token:
@@ -1800,6 +1898,12 @@ class DriveClient:
                             result.added.append(perm_email)
                             result.permission_ids[perm_email] = str(patched.get("id", perm_id) or perm_id)
                     else:
+                        raw_details = perm.get("permissionDetails", [])
+                        is_inherited = isinstance(raw_details, list) and any(
+                            isinstance(d, Mapping) and bool(d.get("inherited")) for d in raw_details
+                        )
+                        if is_inherited:
+                            continue
                         if role == "writer" and perm_id:
                             try:
                                 self._request_json(
@@ -1807,6 +1911,11 @@ class DriveClient:
                                     f"{perms_base_url}/{urllib.parse.quote(perm_id, safe='')}",
                                 )
                             except DriveError as exc:
+                                if exc.status_code == 403 and (
+                                    str(exc.details.get("error_reason", "")) == "cannotModifyInheritedPermission"
+                                    or "inherited permission" in exc.message.lower()
+                                ):
+                                    continue
                                 raise self._error(
                                     exc.code,
                                     f"Permission revoke failed for '{perm_email}': {exc.message}",

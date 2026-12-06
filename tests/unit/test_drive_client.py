@@ -1444,6 +1444,102 @@ def test_http_403_rate_limit_retries_while_permission_denied_fails_fast(
         srv.close()
 
 
+def test_write_rclone_token_preserves_0600_and_bundled_rclone_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conf_path = _write_rclone_conf(tmp_path / "secrets" / "rclone.conf")
+
+    # 1. Verify 0o600 creation mode in os.open (and stat mode 0o600 on POSIX)
+    import stat
+
+    seen_open_modes: list[int] = []
+    real_os_open = os.open
+
+    def spy_os_open(path: str, flags: int, mode: int = 0o777) -> int:
+        if ".tmp-" in str(path):
+            seen_open_modes.append(mode)
+        return real_os_open(path, flags, mode)
+
+    monkeypatch.setattr(drive_client_mod.os, "open", spy_os_open)
+    if os.name != "nt":
+        os.chmod(conf_path, 0o644)
+
+    client = DriveClient(_make_config(tmp_path, rclone_conf=conf_path))
+    cp, tok = client._read_rclone_section()
+    tok["access_token"] = "ya29.updated_mode_0600_token"
+    client._write_rclone_token(cp, tok)
+
+    assert seen_open_modes == [0o600]
+    if os.name != "nt":
+        assert stat.S_IMODE(conf_path.stat().st_mode) == 0o600
+
+    # 2. Non-existent bin/rclone(.exe) falls back to system PATH rclone
+    sys_bin = tmp_path / "sys_rclone_dir"
+    sys_bin.mkdir()
+    sys_exe = sys_bin / ("rclone.exe" if os.name == "nt" else "rclone")
+    sys_exe.write_bytes(b"stub")
+    monkeypatch.setenv("PATH", str(sys_bin))
+
+    fb_client = DriveClient(
+        _make_config(
+            tmp_path,
+            rclone_conf=conf_path,
+            rclone_exe=tmp_path / "nonexistent_checkout" / "bin" / "rclone.exe",
+        )
+    )
+    assert fb_client._rclone_exe_path.resolve() == sys_exe.resolve()
+
+    # 3. _upload_via_rclone with project_name=None and folder_id uses --drive-root-folder-id
+    local_zip = tmp_path / "cap.zip"
+    local_zip.write_bytes(b"PK\x03\x04test")
+    captured_argv: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        captured_argv.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    fb_client._upload_via_rclone(local_zip, None, "cap.zip", folder_id="fld-direct-123")
+    assert len(captured_argv) == 1
+    assert "--drive-root-folder-id" in captured_argv[0]
+    idx = captured_argv[0].index("--drive-root-folder-id")
+    assert captured_argv[0][idx + 1] == "fld-direct-123"
+    assert captured_argv[0][-1] == "gdrive_master:cap.zip"
+
+    # 4. Inherited permissions on project subfolders are skipped without DELETE (preventing HTTP 403)
+    def inherited_handler(rec: RecordedRequest) -> tuple[int, dict[str, str], bytes]:
+        if rec.path == "/drive/v3/files/fld-sub/permissions" and rec.method == "GET":
+            assert "permissionDetails(inherited)" in rec.query.get("fields", [""])[0]
+            return _json_resp(
+                200,
+                {
+                    "permissions": [
+                        {
+                            "id": "p-inherited",
+                            "type": "user",
+                            "role": "writer",
+                            "emailAddress": "inherited-parent@example.com",
+                            "permissionDetails": [{"inherited": True}],
+                        }
+                    ]
+                },
+            )
+        if rec.method == "DELETE":
+            return _json_resp(403, {"error": {"message": "Cannot remove inherited permissions"}})
+        return _json_resp(404, {"error": {"message": "not found"}})
+
+    inh_srv = _start_mock_server(inherited_handler)
+    try:
+        inh_client = DriveClient(_make_config(tmp_path, rclone_conf=conf_path), drive_api_base=inh_srv.drive_api_base)
+        inh_res = inh_client.sync_folder_permissions("fld-sub", [])
+        assert inh_res.removed == []
+        assert not any(r.method == "DELETE" for r in inh_srv.requests)
+    finally:
+        inh_srv.close()
+
+
+
 
 
 

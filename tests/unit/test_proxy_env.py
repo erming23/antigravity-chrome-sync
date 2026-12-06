@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
+import ssl
+import struct
 import threading
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -17,6 +22,8 @@ from antigravity_chrome_sync.proxy_env import (
     build_urllib_opener,
     build_urllib_proxy_handler,
     detect_env_proxy,
+    detect_system_proxy,
+    probe_google_connectivity,
 )
 
 
@@ -46,6 +53,73 @@ def test_detect_env_proxy_precedence() -> None:
         detect_env_proxy({"HTTPS_PROXY": "http://127.0.0.1:7890", "ACSYNC_PROXY_URL": "http://127.0.0.1:9000"})
         == "http://127.0.0.1:9000"
     )
+
+
+def test_detect_system_proxy_os_registry_and_socks5_fallback() -> None:
+    # 1. Explicit HTTP(S) env var wins first
+    assert (
+        detect_system_proxy(
+            {"HTTPS_PROXY": "http://127.0.0.1:8888", "ALL_PROXY": "socks5://127.0.0.1:7890"},
+            system_proxies={"https": "http://127.0.0.1:7890"},
+        )
+        == "http://127.0.0.1:8888"
+    )
+
+    # 2. OS system proxy (Windows Registry / macOS sysconf) wins over socks5:// env and normalizes bare host:port
+    assert (
+        detect_system_proxy(
+            {"HTTPS_PROXY": "socks5://127.0.0.1:7890"},
+            system_proxies={"http": "127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+        )
+        == "http://127.0.0.1:7890"
+    )
+    assert (
+        detect_system_proxy({}, system_proxies={"https": "127.0.0.1:7897"})
+        == "http://127.0.0.1:7897"
+    )
+    assert (
+        detect_system_proxy({}, system_proxies={"socks": "socks://127.0.0.1:10808"})
+        == "socks5://127.0.0.1:10808"
+    )
+
+    # 3. Falls back to socks5 / socks5h in environment when OS system proxy is absent
+    assert (
+        detect_system_proxy({"ALL_PROXY": "socks5://127.0.0.1:7890"}, system_proxies={})
+        == "socks5://127.0.0.1:7890"
+    )
+    assert detect_system_proxy({}, system_proxies={}) == ""
+
+
+def test_probe_google_connectivity_three_stage_order() -> None:
+    # Stage 1: Direct connection works -> uses direct ("") even if system proxy exists!
+    res_direct = probe_google_connectivity(
+        env={},
+        system_proxies={"https": "http://127.0.0.1:7890"},
+        reachability_fn=lambda proxy, _t: proxy == "",
+    )
+    assert res_direct["reachable"] is True
+    assert res_direct["mode"] == "direct"
+    assert res_direct["proxy_url"] == ""
+
+    # Stage 2: Direct fails -> detects & verifies system proxy
+    res_sys = probe_google_connectivity(
+        env={},
+        system_proxies={"https": "http://127.0.0.1:7890"},
+        reachability_fn=lambda proxy, _t: proxy == "http://127.0.0.1:7890",
+    )
+    assert res_sys["reachable"] is True
+    assert res_sys["mode"] == "system_proxy"
+    assert res_sys["proxy_url"] == "http://127.0.0.1:7890"
+
+    # Stage 3: Neither direct nor system proxy works -> prompts that proxy is required
+    res_req = probe_google_connectivity(
+        env={},
+        system_proxies={},
+        reachability_fn=lambda _p, _t: False,
+    )
+    assert res_req["reachable"] is False
+    assert res_req["mode"] == "proxy_required"
+    assert "必须先" in res_req["message"]
 
 
 def test_strips_all_proxy_case_variants() -> None:
@@ -181,6 +255,11 @@ def test_build_urllib_opener_reaches_local_server_directly() -> None:
 def test_urllib_handler_bypasses_userinfo_local_urls_and_reused_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Hostile NO_PROXY=* in os.environ must NOT bypass configured proxy_url, and os.environ must never mutate
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("HTTP_PROXY", "http://env-should-be-ignored:9999")
+    env_snapshot = dict(os.environ)
+
     handler = build_urllib_proxy_handler("http://127.0.0.1:7890")
 
     userinfo_ip_req = urllib.request.Request("http://user:pass@127.0.0.1:8080/cb")
@@ -190,6 +269,10 @@ def test_urllib_handler_bypasses_userinfo_local_urls_and_reused_requests(
     userinfo_localhost_req = urllib.request.Request("http://user:p@ss@localhost:9090/cb")
     assert handler.proxy_open(userinfo_localhost_req, "127.0.0.1:7890", "http") is None
     assert userinfo_localhost_req.host != "127.0.0.1:7890"
+
+    ipv6_loopback_req = urllib.request.Request("http://[::1]:8080/cb")
+    assert handler.proxy_open(ipv6_loopback_req, "127.0.0.1:7890", "http") is None
+    assert ipv6_loopback_req.host == "[::1]:8080"
 
     # Fallback when full_url is empty uses req.host with userinfo@ stripped (never calls set_proxy)
     class _StubReq:
@@ -201,22 +284,274 @@ def test_urllib_handler_bypasses_userinfo_local_urls_and_reused_requests(
 
     assert handler.proxy_open(_StubReq(), "127.0.0.1:7890", "http") is None  # type: ignore[arg-type]
 
-    # When Request already had set_proxy called, target hostname must still come from full_url
-    super_calls: list[str] = []
-    real_super_proxy_open = urllib.request.ProxyHandler.proxy_open
+    # Remote request routes through proxy even when NO_PROXY=* is in os.environ
+    remote_fresh = urllib.request.Request("https://www.googleapis.com/drive/v3/files")
+    assert handler.proxy_open(remote_fresh, "http://alice:sec@127.0.0.1:7890", "https") is None
+    assert remote_fresh.host == "127.0.0.1:7890"
+    assert getattr(remote_fresh, "_tunnel_host", None) == "www.googleapis.com"
+    assert remote_fresh.type == "https"
+    assert "Proxy-authorization" in remote_fresh.headers
 
-    def spy_super_proxy_open(self, req, proxy, type):  # noqa: A002
-        super_calls.append(req.full_url)
-        return real_super_proxy_open(self, req, proxy, type)
-
-    monkeypatch.setattr(urllib.request.ProxyHandler, "proxy_open", spy_super_proxy_open)
-
-    # Local URL with userinfo@ must NOT reach super().proxy_open
-    assert handler.proxy_open(userinfo_ip_req, "127.0.0.1:7890", "http") is None
-    assert super_calls == []
-
-    # Reused remote Request (req.host == "127.0.0.1:7890") MUST reach super().proxy_open
+    # Reused remote Request preserves _tunnel_host and https scheme without clobbering selector
     remote_reused = urllib.request.Request("https://www.googleapis.com/drive/v3/files")
     remote_reused.set_proxy("127.0.0.1:7890", "https")
-    handler.proxy_open(remote_reused, "http://127.0.0.1:7890", "https")
-    assert super_calls == ["https://www.googleapis.com/drive/v3/files"]
+    assert handler.proxy_open(remote_reused, "http://127.0.0.1:7890", "https") is None
+    assert remote_reused.host == "127.0.0.1:7890"
+    assert getattr(remote_reused, "_tunnel_host", None) == "www.googleapis.com"
+    assert remote_reused.type == "https"
+    assert dict(os.environ) == env_snapshot
+
+
+def test_multithreaded_loopback_bypass_never_mutates_os_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "sentinel.local")
+    monkeypatch.setenv("HTTP_PROXY", "http://sentinel-proxy:3128")
+
+    class _TrackingEnvDict(dict):
+        mutated = False
+
+        def __setitem__(self, k, v):
+            self.mutated = True
+            return super().__setitem__(k, v)
+
+        def pop(self, *args):
+            self.mutated = True
+            return super().pop(*args)
+
+    class _LocalEchoHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            payload = self.path.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalEchoHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    env_before = dict(os.environ)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(12)
+
+    def _worker(tid: int) -> None:
+        try:
+            opener = build_urllib_opener("http://127.0.0.1:1")  # Dead proxy port; local MUST bypass!
+            handler = build_urllib_proxy_handler("http://127.0.0.1:7890")
+            barrier.wait(timeout=5)
+            for step in range(5):
+                assert os.environ.get("NO_PROXY") == "sentinel.local"
+                assert os.environ.get("HTTP_PROXY") == "http://sentinel-proxy:3128"
+                with opener.open(f"http://127.0.0.1:{port}/t{tid}_{step}", timeout=3) as resp:
+                    assert resp.read() == f"/t{tid}_{step}".encode("utf-8")
+                rem = urllib.request.Request(f"https://api.example.com/v{tid}/{step}")
+                handler.https_open(rem)
+                assert rem.host == "127.0.0.1:7890"
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    try:
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        assert errors == []
+        assert dict(os.environ) == env_before
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class _MockSocks5Server:
+    """Minimal ephemeral TCP SOCKS5 server forwarding traffic to a local HTTP backend."""
+
+    def __init__(
+        self,
+        backend_port: int,
+        *,
+        expected_auth: tuple[str, str] | None = None,
+    ) -> None:
+        self.backend_port = backend_port
+        self.expected_auth = expected_auth
+        self.recorded_requests: list[tuple[int, str, int]] = []
+        self._lock = threading.Lock()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(16)
+        self.port = self._sock.getsockname()[1]
+        self._closed = False
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _accept_loop(self) -> None:
+        while not self._closed:
+            try:
+                client, _ = self._sock.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
+
+    def _handle_client(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            client.settimeout(5.0)
+            ver, nmethods = _recv_exact(client, 2)
+            assert ver == 0x05
+            methods = _recv_exact(client, nmethods)
+
+            if self.expected_auth is not None:
+                if 0x02 not in methods:
+                    client.sendall(b"\x05\xff")
+                    return
+                client.sendall(b"\x05\x02")
+                aver, ulen = _recv_exact(client, 2)
+                assert aver == 0x01
+                uname = _recv_exact(client, ulen).decode("utf-8")
+                plen = _recv_exact(client, 1)[0]
+                passwd = _recv_exact(client, plen).decode("utf-8")
+                if (uname, passwd) != self.expected_auth:
+                    client.sendall(b"\x01\x01")
+                    return
+                client.sendall(b"\x01\x00")
+            else:
+                if 0x00 not in methods:
+                    client.sendall(b"\x05\xff")
+                    return
+                client.sendall(b"\x05\x00")
+
+            c_ver, cmd, _rsv, atyp = _recv_exact(client, 4)
+            assert c_ver == 0x05 and cmd == 0x01
+            if atyp == 0x01:
+                dst_host = str(ipaddress.IPv4Address(_recv_exact(client, 4)))
+            elif atyp == 0x04:
+                dst_host = str(ipaddress.IPv6Address(_recv_exact(client, 16)))
+            elif atyp == 0x03:
+                dlen = _recv_exact(client, 1)[0]
+                dst_host = _recv_exact(client, dlen).decode("ascii")
+            else:
+                client.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            dst_port = struct.unpack("!H", _recv_exact(client, 2))[0]
+
+            with self._lock:
+                self.recorded_requests.append((atyp, dst_host, dst_port))
+
+            upstream = socket.create_connection(("127.0.0.1", self.backend_port), timeout=5.0)
+            client.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", self.backend_port))
+
+            def _pipe(src: socket.socket, dst: socket.socket) -> None:
+                try:
+                    while True:
+                        data = src.recv(4096)
+                        if not data:
+                            break
+                        dst.sendall(data)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+            t1 = threading.Thread(target=_pipe, args=(client, upstream), daemon=True)
+            t2 = threading.Thread(target=_pipe, args=(upstream, client), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+        except Exception:
+            pass
+        finally:
+            client.close()
+            if upstream is not None:
+                upstream.close()
+
+
+def test_socks5_and_socks5h_opener_no_auth_rfc1929_ip_literals_and_loopback_bypass() -> None:
+    class _BackendHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            host_hdr = self.headers.get("Host", "")
+            body = f"proxied:{host_hdr}:{self.path}".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), _BackendHandler)
+    backend_port = backend.server_address[1]
+    threading.Thread(target=backend.serve_forever, daemon=True).start()
+
+    socks_no_auth = _MockSocks5Server(backend_port)
+    socks_auth = _MockSocks5Server(backend_port, expected_auth=("alice", "s3cr3t!"))
+    try:
+        # 1. No-auth socks5h:// with hostname (ATYP 0x03), IPv4 literal (ATYP 0x01), IPv6 literal (ATYP 0x04)
+        opener_no_auth = build_urllib_opener(f"socks5h://127.0.0.1:{socks_no_auth.port}")
+        with opener_no_auth.open("http://remote.example.test:8080/hello", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.read() == b"proxied:remote.example.test:8080:/hello"
+
+        with opener_no_auth.open("http://93.184.216.34:8081/ip4", timeout=5) as resp:
+            assert resp.read() == b"proxied:93.184.216.34:8081:/ip4"
+
+        with opener_no_auth.open("http://[2001:db8::1]:8082/ip6", timeout=5) as resp:
+            assert resp.read() == b"proxied:[2001:db8::1]:8082:/ip6"
+
+        assert socks_no_auth.recorded_requests == [
+            (0x03, "remote.example.test", 8080),
+            (0x01, "93.184.216.34", 8081),
+            (0x04, "2001:db8::1", 8082),
+        ]
+
+        # 2. Loopback bypass with socks5:// must hit local backend directly without touching SOCKS5 server
+        before_count = len(socks_no_auth.recorded_requests)
+        opener_socks5 = build_urllib_opener(f"socks5://127.0.0.1:{socks_no_auth.port}")
+        with opener_socks5.open(f"http://127.0.0.1:{backend_port}/direct", timeout=5) as resp:
+            assert resp.read() == f"proxied:127.0.0.1:{backend_port}:/direct".encode("utf-8")
+        assert len(socks_no_auth.recorded_requests) == before_count
+
+        # 3. RFC 1929 username/password auth (valid credentials succeed, wrong credentials raise URLError)
+        custom_ctx = ssl.create_default_context()
+        opener_auth_ok = build_urllib_opener(
+            f"socks5h://alice:s3cr3t%21@127.0.0.1:{socks_auth.port}",
+            ssl_context=custom_ctx,
+        )
+        with opener_auth_ok.open("http://drive.googleapis.test/files", timeout=5) as resp:
+            assert resp.read() == b"proxied:drive.googleapis.test:/files"
+        assert socks_auth.recorded_requests == [(0x03, "drive.googleapis.test", 80)]
+
+        opener_auth_bad = build_urllib_opener(f"socks5://alice:wrongpass@127.0.0.1:{socks_auth.port}")
+        with pytest.raises(urllib.error.URLError):
+            opener_auth_bad.open("http://drive.googleapis.test/files", timeout=5)
+    finally:
+        socks_no_auth.close()
+        socks_auth.close()
+        backend.shutdown()
+        backend.server_close()

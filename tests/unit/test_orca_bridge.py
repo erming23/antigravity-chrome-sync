@@ -377,3 +377,63 @@ def test_remove_worktree_via_orca_false_skips_orca_cli_even_with_path_id(
     )
     assert rm_explicit.via_orca is True
     assert any(c[1:3] == ["worktree", "rm"] for c in explicit_calls)
+
+
+def test_linux_gnome_screen_reader_collision_guard_and_probe_caching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import antigravity_chrome_sync.orca_bridge as ob_mod
+
+    monkeypatch.delenv("ORCA_CLI_COMMAND", raising=False)
+    monkeypatch.setattr(ob_mod.sys, "platform", "linux")
+
+    # 1. /usr/bin/orca and /bin/orca on Linux are rejected when ORCA_CLI_COMMAND is unset
+    for sys_orca in ("/usr/bin/orca", "/bin/orca"):
+        monkeypatch.setattr(ob_mod.shutil, "which", lambda name, p=sys_orca: None if name == "orca.exe" else p)
+        assert ob_mod.find_orca_executable() is None
+
+    # 2. Custom path containing GNOME screen reader Python script is also rejected on Linux
+    gnome_script = tmp_path / "orca"
+    gnome_script.write_text("#!/usr/bin/python3\nfrom orca import orca\n# GNOME Screen Reader\n", encoding="utf-8")
+    monkeypatch.setattr(ob_mod.shutil, "which", lambda name: None if name == "orca.exe" else str(gnome_script))
+    assert ob_mod.find_orca_executable() is None
+
+    # 3. Legitimate Orca CLI binary in user bin is accepted on Linux
+    real_orca = tmp_path / "orca-cli-bin"
+    real_orca.write_bytes(b"\x7fELF\x02\x01\x01\x00orca-cli-binary")
+    monkeypatch.setattr(ob_mod.shutil, "which", lambda name: None if name == "orca.exe" else str(real_orca))
+    assert ob_mod.find_orca_executable() == str(real_orca)
+
+    # 4. Explicit ORCA_CLI_COMMAND overrides the Linux heuristic
+    monkeypatch.setenv("ORCA_CLI_COMMAND", str(gnome_script))
+    assert ob_mod.find_orca_executable() == str(gnome_script)
+
+    # 5. is_available() uses 2.5s probe timeout and caches result on the OrcaBridge instance
+    seen_timeouts: list[float] = []
+
+    def counting_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        seen_timeouts.append(timeout)
+        return _cp(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "app": {"running": True},
+                        "runtime": {"reachable": True, "state": "ready"},
+                    },
+                }
+            ),
+        )
+
+    bridge = OrcaBridge(runner=counting_runner)
+    assert bridge.is_available() is True
+    assert bridge.is_available() is True
+    assert seen_timeouts == [2.5]
+
+    bridge.clear_cache()
+    assert bridge.is_available() is True
+    assert seen_timeouts == [2.5, 2.5]
+

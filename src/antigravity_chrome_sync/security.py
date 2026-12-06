@@ -6,6 +6,7 @@ import fnmatch
 import ntpath
 import os
 import re
+import shutil
 import stat
 import subprocess
 import zipfile
@@ -52,7 +53,24 @@ BLOCKED_FILENAME_GLOBS = (
     "*.key",
     "*.p12",
     "*.pfx",
-    "*credentials*",
+    "credentials",
+    "*credentials.json",
+    "*credentials*.json",
+    "*credentials*.yaml",
+    "*credentials*.yml",
+    "*credentials*.ini",
+    "*credentials*.conf",
+    "*credentials*.txt",
+    "*credentials*.xml",
+    ".git-credentials",
+    "*client_secret*.json",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "_netrc",
+    "*.tfvars",
+    "terraform.tfstate*",
+    "*.kdbx",
     "rclone.conf",
     "id_rsa",
     "id_ed25519",
@@ -61,6 +79,21 @@ BLOCKED_FILENAME_GLOBS = (
 )
 
 MAX_CONTENT_SCAN_BYTES = 1_048_576  # 1 MiB
+DEFAULT_MAX_ZIP_ENTRIES = 50_000
+DEFAULT_MAX_SINGLE_FILE_BYTES = 256 * 1024 * 1024
+DEFAULT_MAX_TOTAL_EXTRACT_BYTES = 1024 * 1024 * 1024
+
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+_GOCSPX_REDACT_RE = re.compile(r"GOCSPX-[0-9A-Za-z\-_]{16,}")
+_GOOGLE_REFRESH_REDACT_RE = re.compile(r"\b1//[0-9A-Za-z\-_]{20,}")
 
 CONTENT_SECRET_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     (
@@ -80,6 +113,11 @@ CONTENT_SECRET_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
     (
         "token_pattern",
+        "Google OAuth client secret (GOCSPX-...) detected",
+        re.compile(r"GOCSPX-[0-9A-Za-z\-_]{16,}"),
+    ),
+    (
+        "token_pattern",
         "Secret API key (sk-...) detected",
         re.compile(r"\bsk-(?:proj-|ant-api\d+-)?(?=[0-9A-Za-z\-_]*\d)[0-9A-Za-z\-_]{16,}\b"),
     ),
@@ -92,6 +130,11 @@ CONTENT_SECRET_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "token_pattern",
         "OAuth refresh_token literal detected",
         re.compile(r'"refresh_token"\s*:\s*"[^"\s]{8,}"'),
+    ),
+    (
+        "token_pattern",
+        "Google OAuth refresh token (1//...) detected",
+        re.compile(r"\b1//[0-9A-Za-z\-_]{20,}"),
     ),
     (
         "token_pattern",
@@ -132,17 +175,38 @@ def clean_git_env(
     return env
 
 
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
 def _is_reparse_point(path: Path) -> bool:
-    """Return True if path is a symlink or a Windows NTFS directory junction."""
+    """Return True if path is a symlink or a Windows NTFS junction / name-surrogate reparse point."""
     if path.is_symlink():
         return True
     is_junction = getattr(path, "is_junction", None)
     if callable(is_junction):
         try:
-            return bool(is_junction())
+            if is_junction():
+                return True
         except OSError:
             return False
-    return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    if reparse_tag:
+        if (
+            reparse_tag in (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+            or bool(reparse_tag & 0x20000000)
+        ):
+            return True
+        return False
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def is_git_repo(root: Path) -> bool:
@@ -562,22 +626,31 @@ def scan_sensitive_files(
         except OSError:
             continue
 
-        if b"\x00" in raw_bytes[:8192]:
-            continue
+        if raw_bytes.startswith(b"\xff\xfe") and not raw_bytes.startswith(b"\xff\xfe\x00\x00"):
+            text = raw_bytes[2:].decode("utf-16-le", errors="replace")
+        elif raw_bytes.startswith(b"\xfe\xff"):
+            text = raw_bytes[2:].decode("utf-16-be", errors="replace")
+        else:
+            if b"\x00" in raw_bytes[:8192]:
+                continue
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
 
-        text = raw_bytes.decode("utf-8", errors="replace")
         for lineno, line_text in enumerate(text.splitlines(), start=1):
             for rule_id, rule_reason, pattern in CONTENT_SECRET_RULES:
                 if pattern.search(line_text):
+                    scrubbed = redact_secrets(line_text)
+                    scrubbed = _GOCSPX_REDACT_RE.sub("GOCSPX-***REDACTED***", scrubbed)
+                    scrubbed = _GOOGLE_REFRESH_REDACT_RE.sub("1//***REDACTED***", scrubbed)
                     findings.append(
                         SecurityFinding(
                             path=rel_posix,
                             rule=rule_id,
                             reason=rule_reason,
                             line=lineno,
-                            snippet=redact_secrets(line_text)[:120],
+                            snippet=scrubbed[:120],
                         )
                     )
+                    break
 
     return findings
 
@@ -601,20 +674,40 @@ def _validate_zip_member(
     ):
         raise ZipTraversalError(f"Absolute or drive-qualified path rejected: {raw_name!r}")
 
-    mode = (member.external_attr >> 16) & 0o170000
-    if stat.S_ISLNK(mode):
-        raise ZipTraversalError(f"Symlink entry in zip rejected: {raw_name!r}")
+    mode = (member.external_attr >> 16) & 0xFFFF
+    file_type = stat.S_IFMT(mode)
+    if file_type != 0 and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+        if stat.S_ISLNK(mode):
+            raise ZipTraversalError(f"Symlink entry in zip rejected: {raw_name!r}")
+        raise ZipTraversalError(
+            f"Special non-regular file entry in zip rejected (mode={oct(mode)}): {raw_name!r}"
+        )
 
-    parts = [p for p in norm.split("/") if p]
-    if ".." in parts:
+    raw_parts = [p for p in norm.split("/") if p]
+    if ".." in raw_parts:
         raise ZipTraversalError(f"Parent traversal '..' rejected: {raw_name!r}")
 
+    parts: list[str] = []
+    for part in raw_parts:
+        if part == ".":
+            continue
+        if part.endswith(".") or part.endswith(" "):
+            raise ZipTraversalError(
+                f"Zip path segment with trailing dot or space rejected: {raw_name!r}"
+            )
+        stem = part.split(".", 1)[0].strip().upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise ZipTraversalError(
+                f"Windows reserved device name '{part}' in zip rejected: {raw_name!r}"
+            )
+        parts.append(part)
+
     if member.is_dir():
-        if parts and parts != ["."]:
+        if parts:
             _check_no_disk_symlink_escape(dest_dir, dest_root, parts, raw_name)
         return True, parts
 
-    if not parts or parts == ["."]:
+    if not parts:
         raise ZipTraversalError(f"Invalid file entry path in zip: {raw_name!r}")
 
     _check_no_disk_symlink_escape(dest_dir, dest_root, parts, raw_name)
@@ -641,11 +734,18 @@ def _check_no_disk_symlink_escape(
         raise ZipTraversalError(f"Zip entry escapes destination directory: {raw_name!r}")
 
 
-def safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
-    """Two-pass safe zip extraction rejecting traversal, drive/UNC paths, symlinks, and junctions.
+def safe_extract_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    max_entries: int = DEFAULT_MAX_ZIP_ENTRIES,
+    max_single_file_bytes: int = DEFAULT_MAX_SINGLE_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_EXTRACT_BYTES,
+) -> list[Path]:
+    """Two-pass safe zip extraction rejecting traversal, drive/UNC paths, symlinks, junctions, and zip bombs.
 
-    Pass 1 validates EVERY member before any directory or file is created in ``dest_dir``.
-    Pass 2 extracts validated file members and returns the list of extracted file Paths.
+    Pass 1 validates EVERY member and declared sizes before any directory or file is created in ``dest_dir``.
+    Pass 2 streams validated file members while enforcing actual uncompressed byte limits.
     """
     dest_dir = Path(dest_dir)
     if dest_dir.exists() and _is_reparse_point(dest_dir):
@@ -654,24 +754,78 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
 
     validated_files: list[tuple[zipfile.ZipInfo, list[str]]] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
+        members = zf.infolist()
+        if len(members) > max_entries:
+            raise ZipTraversalError(
+                f"Zip archive contains {len(members)} entries, exceeding max_entries={max_entries}"
+            )
+
+        declared_total = 0
+        for member in members:
+            if member.file_size < 0 or member.file_size > max_single_file_bytes:
+                raise ZipTraversalError(
+                    f"Zip entry {member.filename!r} declared size ({member.file_size} bytes) "
+                    f"exceeds max_single_file_bytes={max_single_file_bytes}"
+                )
+            declared_total += member.file_size
+            if declared_total > max_total_bytes:
+                raise ZipTraversalError(
+                    f"Zip archive declared uncompressed total ({declared_total} bytes) "
+                    f"exceeds max_total_bytes={max_total_bytes}"
+                )
             is_dir, parts = _validate_zip_member(member, dest_dir, dest_root)
             if not is_dir:
                 validated_files.append((member, parts))
 
+        dest_existed = dest_root.exists()
         dest_root.mkdir(parents=True, exist_ok=True)
         extracted: list[Path] = []
-        for member, parts in validated_files:
-            target = dest_root / Path(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if _is_reparse_point(target.parent) or _is_reparse_point(target):
-                raise ZipTraversalError(f"Extraction target is a symlink or junction: {member.filename!r}")
-            if not target.parent.resolve().is_relative_to(dest_root):
-                raise ZipTraversalError(f"Extraction parent escapes destination: {member.filename!r}")
-            with zf.open(member, "r") as src, target.open("wb") as dst:
-                while chunk := src.read(65536):
-                    dst.write(chunk)
-            extracted.append(target)
+        total_written = 0
+        try:
+            for member, parts in validated_files:
+                target = dest_root / Path(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if _is_reparse_point(target.parent) or _is_reparse_point(target):
+                    raise ZipTraversalError(f"Extraction target is a symlink or junction: {member.filename!r}")
+                if not target.parent.resolve().is_relative_to(dest_root):
+                    raise ZipTraversalError(f"Extraction parent escapes destination: {member.filename!r}")
+
+                file_written = 0
+                extracted.append(target)
+                with zf.open(member, "r") as src, target.open("wb") as dst:
+                    while chunk := src.read(65536):
+                        chunk_len = len(chunk)
+                        file_written += chunk_len
+                        total_written += chunk_len
+                        if file_written > max_single_file_bytes:
+                            raise ZipTraversalError(
+                                f"Zip entry {member.filename!r} uncompressed stream exceeded "
+                                f"max_single_file_bytes={max_single_file_bytes}"
+                            )
+                        if total_written > max_total_bytes:
+                            raise ZipTraversalError(
+                                f"Zip archive uncompressed stream exceeded max_total_bytes={max_total_bytes}"
+                            )
+                        dst.write(chunk)
+        except Exception:
+            for fpath in reversed(extracted):
+                try:
+                    if fpath.exists() or fpath.is_symlink():
+                        fpath.unlink()
+                except OSError:
+                    pass
+            if not dest_existed:
+                shutil.rmtree(dest_root, ignore_errors=True)
+            else:
+                for fpath in reversed(extracted):
+                    parent = fpath.parent
+                    while parent != dest_root and parent.is_relative_to(dest_root):
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
+            raise
 
     return extracted
 

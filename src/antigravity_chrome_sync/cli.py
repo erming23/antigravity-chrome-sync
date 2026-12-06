@@ -1,10 +1,11 @@
-"""CLI-first dual-mode interface (human-friendly default + contractVersion: 1 --json) for acsync."""
+"""CLI-first dual-mode interface (human-friendly default + --json) for acsync."""
 
 from __future__ import annotations
 
 import argparse
 import configparser
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -13,10 +14,13 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import antigravity_chrome_sync.config_store as _config_store
+from antigravity_chrome_sync import __version__
 from antigravity_chrome_sync.config_store import (
     ConfigStoreError,
     config_lock,
     default_config,
+    is_source_checkout,
     load_config,
     load_state,
     mutate_config,
@@ -48,7 +52,7 @@ from antigravity_chrome_sync.models import (
 from antigravity_chrome_sync.orca_bridge import OrcaError
 from antigravity_chrome_sync.prompt_gen import copy_to_clipboard, render_relay_prompt
 from antigravity_chrome_sync.proxy_env import DEFAULT_NO_PROXY, detect_env_proxy
-from antigravity_chrome_sync.security import SecurityError, ZipTraversalError
+from antigravity_chrome_sync.security import SecurityError, ZipTraversalError, is_git_repo
 
 
 class _CliArgError(Exception):
@@ -57,6 +61,10 @@ class _CliArgError(Exception):
 
 class _CliHelpExit(Exception):
     """Raised when -h / --help is requested without writing directly to stdout."""
+
+
+class _CliVersionExit(Exception):
+    """Raised when -V / --version is requested without writing directly to stdout."""
 
 
 class _SilentHelpAction(argparse.Action):
@@ -85,6 +93,68 @@ class _SilentHelpAction(argparse.Action):
         option_string: str | None = None,
     ) -> None:
         raise _CliHelpExit(parser.format_help())
+
+
+class _SilentVersionAction(argparse.Action):
+    """Custom version action that exits cleanly via _CliVersionExit."""
+
+    def __init__(
+        self,
+        option_strings: Sequence[str],
+        dest: str = argparse.SUPPRESS,
+        default: Any = argparse.SUPPRESS,
+        help: str | None = "Show program version and exit",
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        raise _CliVersionExit()
+
+
+_detect_source_root = _config_store.detect_source_root
+_is_default_bundled_rclone_path = _config_store.is_default_bundled_rclone_path
+_which_system_rclone = _config_store.which_system_rclone
+
+
+class _RedactingTeeStream(io.TextIOBase):
+    """Line-buffered Tee stream forwarding redacted auth lines to stderr while capturing raw text."""
+
+    def __init__(self, target: Any, capture: io.StringIO, extra_secrets: Sequence[str]) -> None:
+        self._target = target
+        self._capture = capture
+        self._secrets = list(extra_secrets)
+        self._pending = ""
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        self._capture.write(s)
+        self._pending += s
+        while "\n" in self._pending:
+            line, self._pending = self._pending.split("\n", 1)
+            safe_line = redact_secrets(line, self._secrets)
+            self._target.write(safe_line + "\n")
+            self._target.flush()
+        return len(s)
+
+    def flush(self) -> None:
+        if self._pending:
+            safe_tail = redact_secrets(self._pending, self._secrets)
+            self._target.write(safe_tail)
+            self._pending = ""
+        self._target.flush()
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
@@ -170,6 +240,8 @@ def _extract_cli_secrets(argv: Sequence[str]) -> list[str]:
 # NOTE: Keep -h / --help OUT of _REGISTERED_CLI_FLAGS so `--note "--help"` continues
 # to normalize as `--note=--help` while standalone `-h` / `--help` triggers _SilentHelpAction.
 _REGISTERED_CLI_FLAGS = frozenset({
+    "-V",
+    "--version",
     "--json",
     "--data-dir",
     "--config",
@@ -177,6 +249,7 @@ _REGISTERED_CLI_FLAGS = frozenset({
     "--path",
     "--trigger",
     "--bundle-all",
+    "--bundle-all-branches",
     "--include-wip",
     "--exclude",
     "--default-worktree",
@@ -208,6 +281,8 @@ _REGISTERED_CLI_FLAGS = frozenset({
     "--host",
     "--port",
     "--no-browser",
+    "--install-rclone",
+    "--rclone-version",
 })
 
 
@@ -255,7 +330,6 @@ def _extract_pre_global_flags(argv: Sequence[str]) -> tuple[str | None, str | No
         "--trigger",
         "--exclude",
         "--default-worktree",
-        "--enabled",
         "--email",
         "--project",
         "--note",
@@ -267,6 +341,7 @@ def _extract_pre_global_flags(argv: Sequence[str]) -> tuple[str | None, str | No
         "--remote-name",
         "--rclone-exe",
         "--rclone-conf",
+        "--rclone-version",
         "--client-id",
         "--client-secret",
         "--task",
@@ -274,7 +349,8 @@ def _extract_pre_global_flags(argv: Sequence[str]) -> tuple[str | None, str | No
         "--host",
         "--port",
     }
-    toggle_bool_flags = {"--bundle-all", "--include-wip"}
+    optional_bool_flags = {"--bundle-all", "--bundle-all-branches", "--include-wip", "--enabled"}
+    bool_value_literals = {"true", "1", "yes", "on", "false", "0", "no", "off"}
     while i < len(tokens):
         tok = tokens[i]
         if tok == "--":
@@ -295,14 +371,12 @@ def _extract_pre_global_flags(argv: Sequence[str]) -> tuple[str | None, str | No
             config_path = tok.split("=", 1)[1]
             i += 1
             continue
-        if tok in toggle_bool_flags:
-            if (
-                positionals[:2] == ["projects", "toggle"]
-                and i + 1 < len(tokens)
-                and not tokens[i + 1].startswith("-")
-            ):
-                i += 2
-                continue
+        if tok in optional_bool_flags:
+            subcmd_depth = 2 if positionals[:1] in (["projects"], ["accounts"], ["daemon"]) else 1
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                if tokens[i + 1].strip().lower() in bool_value_literals or len(positionals) >= subcmd_depth:
+                    i += 2
+                    continue
             i += 1
             continue
         if tok in value_flags and i + 1 < len(tokens):
@@ -321,70 +395,46 @@ def _extract_pre_global_flags(argv: Sequence[str]) -> tuple[str | None, str | No
         cmd = f"{positionals[0]} {positionals[1]}"
     elif positionals:
         cmd = positionals[0]
+    elif any(tok in {"-V", "--version"} for tok in tokens[: tokens.index("--") if "--" in tokens else len(tokens)]):
+        cmd = "version"
     else:
         cmd = "cli"
     return data_dir, config_path, cmd
 
 
-def _collect_known_secrets(config_path: Path, repo_root: Path) -> list[str]:
-    secrets: list[str] = []
-    rclone_conf_candidates: list[Path] = [repo_root / ".secrets" / "rclone.conf"]
-    remote_name = "gdrive_master"
+def _collect_known_secrets(config_path: Path, repo_root: Path | None = None) -> list[str]:
+    return list(_config_store.collect_known_secrets(config_path, repo_root))
 
-    if config_path.is_file():
-        try:
-            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-        except Exception:
-            raw_cfg = None
-        if isinstance(raw_cfg, dict):
-            oauth = raw_cfg.get("oauth_client")
-            if isinstance(oauth, dict):
-                csec = str(oauth.get("client_secret", "") or "").strip()
-                if csec:
-                    secrets.append(csec)
-            raw_rconf = str(raw_cfg.get("rclone_conf", "") or "").strip()
-            if raw_rconf:
-                p = Path(raw_rconf).expanduser()
-                if not p.is_absolute():
-                    p = repo_root / p
-                rclone_conf_candidates.insert(0, p)
-            raw_remote = str(raw_cfg.get("remote_name", "") or "").strip()
-            if raw_remote:
-                remote_name = raw_remote
 
-    default_data_rconf = resolve_default_rclone_conf(data_dir=config_path.parent, repo_root=repo_root)
-    if default_data_rconf not in rclone_conf_candidates:
-        rclone_conf_candidates.append(default_data_rconf)
-
-    for rconf in rclone_conf_candidates:
-        if not rconf.is_file():
-            continue
-        try:
-            cp = configparser.ConfigParser(interpolation=None)
-            cp.optionxform = str
-            with rconf.open("r", encoding="utf-8") as fh:
-                cp.read_file(fh)
-            for sec in ([remote_name] if cp.has_section(remote_name) else cp.sections()):
-                csec = cp.get(sec, "client_secret", fallback="").strip()
-                if csec:
-                    secrets.append(csec)
-                raw_tok = cp.get(sec, "token", fallback="").strip()
-                if raw_tok:
-                    secrets.append(raw_tok)
-                    try:
-                        tok_obj = json.loads(raw_tok)
-                    except Exception:
-                        tok_obj = None
-                    if isinstance(tok_obj, dict):
-                        for k in ("access_token", "refresh_token"):
-                            val = str(tok_obj.get(k, "") or "").strip()
-                            if val:
-                                secrets.append(val)
-        except Exception:
-            continue
-        break
-
-    return [s for s in secrets if len(s) >= 4]
+def _call_render_relay_prompt(
+    *,
+    project_name: str,
+    drive_root_folder: str,
+    bundle_name: str,
+    branch: str,
+    task: str,
+    lang: str,
+    mode: str = "git-bundle",
+    wip_included: bool = False,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "project_name": project_name,
+        "drive_root_folder": drive_root_folder,
+        "bundle_name": bundle_name,
+        "branch": branch,
+        "task": task,
+        "lang": lang,
+    }
+    try:
+        sig = inspect.signature(render_relay_prompt)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "mode" in sig.parameters:
+            kwargs["mode"] = mode
+        if has_var_kw or "wip_included" in sig.parameters:
+            kwargs["wip_included"] = wip_included
+    except (TypeError, ValueError):
+        pass
+    return render_relay_prompt(**kwargs)
 
 
 def _build_parser() -> _CliArgumentParser:
@@ -402,7 +452,7 @@ def _build_parser() -> _CliArgumentParser:
         "--json",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="Emit strict contractVersion: 1 single-line JSON output",
+        help="Emit machine-readable single-line JSON output",
     )
 
     parser = _CliArgumentParser(
@@ -410,6 +460,13 @@ def _build_parser() -> _CliArgumentParser:
         description="Git capsule relay between local IDEs/agents and Web Gemini / Cloud Chrome via Google Drive.",
         add_help=False,
         parents=[global_parent],
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action=_SilentVersionAction,
+        default=argparse.SUPPRESS,
+        help="Show program version and exit",
     )
 
     sub = parser.add_subparsers(dest="cmd", required=True, metavar="<command>")
@@ -435,12 +492,31 @@ def _build_parser() -> _CliArgumentParser:
         help="Reset existing config.json to defaults before applying flags",
     )
     p_init.add_argument(
+        "--install-rclone",
+        action="store_true",
+        default=False,
+        help="Auto-download and SHA-256 verify official rclone into <data_dir>/bin if missing",
+    )
+    p_init.add_argument(
         "--non-interactive",
         action="store_true",
         default=False,
         help="Run non-interactively using defaults and provided flags",
     )
     p_init.set_defaults(command_str="init")
+
+    # install-rclone
+    p_install_rclone = sub.add_parser(
+        "install-rclone",
+        help="Download and SHA-256 verify official rclone binary into <data_dir>/bin",
+        description="Automatically download, SHA-256 verify, and configure the official rclone binary.",
+        add_help=False,
+        parents=[global_parent],
+    )
+    p_install_rclone.add_argument("--proxy-url", default=None, help="HTTP(S)/SOCKS5 proxy URL (pass '' for direct)")
+    p_install_rclone.add_argument("--rclone-version", default="latest", help="rclone release tag (default: latest)")
+    p_install_rclone.add_argument("--force", action="store_true", default=False, help="Re-download even if already installed")
+    p_install_rclone.set_defaults(command_str="install-rclone")
 
     # auth
     p_auth = sub.add_parser(
@@ -509,8 +585,24 @@ def _build_parser() -> _CliArgumentParser:
     p_proj_add.add_argument("--name", required=True, help="Unique project slug")
     p_proj_add.add_argument("--path", required=True, help="Path to local repository or folder")
     p_proj_add.add_argument("--trigger", default="manual", help="Push trigger: manual or post-commit")
-    p_proj_add.add_argument("--bundle-all", action="store_true", default=False, help="Bundle all Git branches")
-    p_proj_add.add_argument("--include-wip", action="store_true", default=False, help="Include uncommitted WIP changes")
+    p_proj_add.add_argument(
+        "--bundle-all",
+        "--bundle-all-branches",
+        dest="bundle_all",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_parse_bool_flag,
+        help="Bundle all Git branches (true/false)",
+    )
+    p_proj_add.add_argument(
+        "--include-wip",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_parse_bool_flag,
+        help="Include uncommitted WIP changes (true/false)",
+    )
     p_proj_add.add_argument("--exclude", action="append", default=[], help="Extra gitignore-style exclude pattern")
     p_proj_add.add_argument("--default-worktree", default="", help="Default worktree path to package")
     p_proj_add.set_defaults(command_str="projects add")
@@ -523,10 +615,33 @@ def _build_parser() -> _CliArgumentParser:
         parents=[global_parent],
     )
     p_proj_toggle.add_argument("--name", required=True, help="Registered project name")
-    p_proj_toggle.add_argument("--enabled", type=_parse_bool_flag, default=None, help="Enable or disable (true/false)")
+    p_proj_toggle.add_argument(
+        "--enabled",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=None,
+        help="Enable or disable (true/false)",
+    )
     p_proj_toggle.add_argument("--trigger", default=None, help="Trigger mode: manual or post-commit")
-    p_proj_toggle.add_argument("--bundle-all", type=_parse_bool_flag, default=None, help="Bundle all branches (true/false)")
-    p_proj_toggle.add_argument("--include-wip", type=_parse_bool_flag, default=None, help="Include WIP changes (true/false)")
+    p_proj_toggle.add_argument(
+        "--bundle-all",
+        "--bundle-all-branches",
+        dest="bundle_all",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=None,
+        help="Bundle all branches (true/false)",
+    )
+    p_proj_toggle.add_argument(
+        "--include-wip",
+        nargs="?",
+        const=True,
+        type=_parse_bool_flag,
+        default=None,
+        help="Include WIP changes (true/false)",
+    )
     p_proj_toggle.add_argument("--default-worktree", default=None, help="Default worktree path")
     p_proj_toggle.set_defaults(command_str="projects toggle")
 
@@ -599,9 +714,26 @@ def _build_parser() -> _CliArgumentParser:
     )
     p_push.add_argument("--project", required=True, help="Registered project name")
     p_push.add_argument("--note", default="", help="Task note written into HANDOFF.md and relay prompt")
-    p_push.add_argument("--include-wip", action="store_true", default=None, help="Include uncommitted working tree changes")
+    p_push.add_argument(
+        "--include-wip",
+        nargs="?",
+        const=True,
+        default=None,
+        type=_parse_bool_flag,
+        help="Include uncommitted working tree changes (true/false)",
+    )
     p_push.add_argument("--worktree", default=None, help="Explicit worktree path to package")
-    p_push.add_argument("--bundle-all", action="store_true", default=None, help="Bundle all Git branches")
+    p_push.add_argument(
+        "--bundle-all",
+        "--bundle-all-branches",
+        dest="bundle_all",
+        nargs="?",
+        const=True,
+        default=None,
+        type=_parse_bool_flag,
+        help="Bundle all Git branches (true/false)",
+    )
+    p_push.add_argument("--lang", choices=("zh", "en"), default="zh", help="Relay prompt language: zh (default) or en")
     p_push.set_defaults(command_str="push")
 
     # pull
@@ -940,7 +1072,7 @@ def _emit_human_success(
 
     if command == "init":
         action_word = "Created" if data.get("created") else "Updated"
-        rclone_state = "found" if data.get("rclone_found") else "not found yet"
+        rclone_state = "found" if data.get("rclone_found") else "not found yet — run 'acsync install-rclone'"
         proxy_val = str(data.get("proxy_url", "") or "") or "direct"
         lines.extend([
             f"[OK] {action_word} configuration at {data.get('config_path')}",
@@ -950,9 +1082,15 @@ def _emit_human_success(
             f"  Proxy       : {proxy_val}",
             "",
             "Next steps:",
-            "  1. acsync auth",
-            "  2. acsync projects add --name <project> --path <repo-dir>",
-            "  3. acsync push --project <project>",
+        ])
+        for idx, step in enumerate(data.get("next_steps", []), 1):
+            lines.append(f"  {idx}. {step}")
+    elif command == "install-rclone":
+        status_note = "already installed" if data.get("already_present") else "downloaded & SHA-256 verified"
+        lines.extend([
+            f"[OK] rclone ready ({status_note})",
+            f"  Executable  : {data.get('rclone_exe')}",
+            f"  Version     : {data.get('version')}",
         ])
     elif command == "doctor":
         healthy = bool(data.get("healthy"))
@@ -997,7 +1135,7 @@ def _emit_human_success(
             f"  Drive root  : {data.get('drive_root_folder')}",
             f"  Drive token : {tok_str}",
             f"  Daemon      : {dm_str}",
-            f"  Orca CLI    : {'available' if data.get('orca_available') else 'not detected'}",
+            f"  Orca CLI    : {'available' if data.get('orca_available') else 'not detected (optional; using standard git worktree)'}",
             f"  Accounts    : {len(accounts)} whitelisted",
             f"  Projects    : {len(projects)} configured",
         ])
@@ -1117,11 +1255,17 @@ def _emit_human_success(
             f"(branch_deleted={data.get('branch_deleted')}, lease={data.get('lease_state')})"
         )
     elif command == "daemon start":
-        lines.append(
-            f"[OK] Daemon started (PID {data.get('pid')}, interval={data.get('poll_interval_sec')}s)"
-        )
+        if data.get("already_running"):
+            lines.append(
+                f"[OK] Daemon already running (PID {data.get('pid')}, interval={data.get('poll_interval_sec')}s)"
+            )
+        else:
+            lines.append(
+                f"[OK] Daemon started (PID {data.get('pid')}, interval={data.get('poll_interval_sec')}s)"
+            )
     elif command == "daemon stop":
-        lines.append(f"[OK] Daemon stopped (was_running={data.get('was_running')})")
+        was_running = bool(data.get("was_running", data.get("stopped", False)))
+        lines.append(f"[OK] Daemon stopped (was_running={was_running})")
     elif command == "daemon status":
         if data.get("running"):
             lines.append(
@@ -1137,7 +1281,12 @@ def _emit_human_success(
     _write_stdout("\n".join(lines))
 
 
-def _check_rclone_exists(rclone_exe: str, repo_root: Path) -> bool:
+def _check_rclone_exists_strict(
+    rclone_exe: str,
+    repo_root: Path | None,
+    *,
+    data_dir: Path | None = None,
+) -> bool:
     stripped = (rclone_exe or "").strip()
     if not stripped:
         return False
@@ -1145,8 +1294,31 @@ def _check_rclone_exists(rclone_exe: str, repo_root: Path) -> bool:
     if candidate.is_absolute():
         return candidate.is_file()
     if "/" in stripped or "\\" in stripped:
-        return (repo_root / candidate).is_file()
-    return bool(shutil.which(stripped) or (repo_root / candidate).is_file())
+        return (repo_root / candidate).is_file() if repo_root is not None else candidate.is_file()
+    if shutil.which(stripped):
+        return True
+    if stripped.lower() in {"rclone", "rclone.exe"} and data_dir is not None:
+        exe_name = "rclone.exe" if os.name == "nt" else "rclone"
+        if (Path(data_dir) / "bin" / exe_name).is_file():
+            return True
+    return (repo_root / candidate).is_file() if repo_root is not None else False
+
+
+def _check_rclone_exists(
+    rclone_exe: str,
+    repo_root: Path | None,
+    *,
+    data_dir: Path | None = None,
+) -> bool:
+    if _check_rclone_exists_strict(rclone_exe, repo_root, data_dir=data_dir):
+        return True
+    if _is_default_bundled_rclone_path(rclone_exe):
+        if data_dir is not None:
+            exe_name = "rclone.exe" if os.name == "nt" else "rclone"
+            if (Path(data_dir) / "bin" / exe_name).is_file():
+                return True
+        return _which_system_rclone() is not None
+    return False
 
 
 def _run_init_command(
@@ -1154,7 +1326,7 @@ def _run_init_command(
     *,
     config_path: Path,
     data_dir: Path,
-    repo_root: Path,
+    repo_root: Path | None,
     warnings: list[str],
 ) -> dict[str, Any]:
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -1197,9 +1369,16 @@ def _run_init_command(
 
         if args.rclone_exe is not None:
             clean_exe = str(args.rclone_exe).strip()
-            cfg.rclone_exe = clean_exe if clean_exe else resolve_default_rclone_exe(repo_root)
-        elif not cfg.rclone_exe.strip() or not existed_before:
-            cfg.rclone_exe = resolve_default_rclone_exe(repo_root)
+            cfg.rclone_exe = clean_exe if clean_exe else resolve_default_rclone_exe(repo_root, data_dir=data_dir)
+        elif (
+            not cfg.rclone_exe.strip()
+            or not existed_before
+            or (
+                _is_default_bundled_rclone_path(cfg.rclone_exe)
+                and not _check_rclone_exists_strict(cfg.rclone_exe, repo_root, data_dir=data_dir)
+            )
+        ):
+            cfg.rclone_exe = resolve_default_rclone_exe(repo_root, data_dir=data_dir)
 
         if not cfg.rclone_conf.strip():
             cfg.rclone_conf = str(resolve_default_rclone_conf(data_dir=data_dir, repo_root=repo_root))
@@ -1213,7 +1392,32 @@ def _run_init_command(
     else:
         saved_cfg, _ = mutate_config(config_path, _apply_init, repo_root=repo_root)
 
-    rclone_found = _check_rclone_exists(saved_cfg.rclone_exe, repo_root)
+    rclone_found = _check_rclone_exists(saved_cfg.rclone_exe, repo_root, data_dir=data_dir)
+    if getattr(args, "install_rclone", False) and not rclone_found:
+        from antigravity_chrome_sync.rclone_installer import install_managed_rclone
+
+        inst = install_managed_rclone(
+            data_dir=data_dir,
+            proxy_url=saved_cfg.proxy_url,
+            version="latest",
+            force=False,
+        )
+        installed_exe = str(inst["rclone_exe"])
+
+        def _bind_installed(cfg: Config) -> None:
+            cfg.rclone_exe = installed_exe
+
+        saved_cfg, _ = mutate_config(config_path, _bind_installed, repo_root=repo_root)
+        rclone_found = True
+
+    next_steps = [
+        "acsync auth --open-browser",
+        "acsync projects add --name <project> --path <repo-dir>",
+        "acsync push --project <project>",
+    ]
+    if not rclone_found:
+        next_steps.insert(0, "acsync install-rclone")
+
     return {
         "initialized": True,
         "created": not existed_before,
@@ -1225,12 +1429,49 @@ def _run_init_command(
         "remote_name": saved_cfg.remote_name,
         "drive_root_folder": saved_cfg.drive_root_folder,
         "proxy_url": saved_cfg.proxy_url,
-        "next_steps": [
-            "acsync auth",
-            "acsync projects add --name <project> --path <repo-dir>",
-            "acsync push --project <project>",
-        ],
+        "next_steps": next_steps,
     }
+
+
+def _persist_auth_overrides(
+    args: argparse.Namespace,
+    *,
+    config_path: Path,
+    repo_root: Path | None,
+    validated_proxy: str | None,
+) -> None:
+    if not config_path.is_file():
+        return
+    has_override = any(
+        val is not None
+        for val in (
+            validated_proxy,
+            args.remote_name,
+            args.rclone_conf,
+            args.rclone_exe,
+            args.client_id,
+            args.client_secret,
+        )
+    )
+    if not has_override:
+        return
+
+    def _apply_auth_cfg(cfg: Config) -> None:
+        if validated_proxy is not None:
+            cfg.proxy_url = validated_proxy
+        if args.remote_name is not None and str(args.remote_name).strip():
+            cfg.remote_name = str(args.remote_name).strip()
+        if args.rclone_conf is not None and str(args.rclone_conf).strip():
+            cfg.rclone_conf = str(Path(str(args.rclone_conf)).expanduser().resolve())
+        if args.rclone_exe is not None and str(args.rclone_exe).strip():
+            raw_exe = str(args.rclone_exe).strip()
+            exe_cand = Path(raw_exe).expanduser()
+            cfg.rclone_exe = str(exe_cand.resolve()) if exe_cand.is_file() else raw_exe
+        if args.client_id is not None or args.client_secret is not None:
+            cfg.oauth_client.client_id = (args.client_id or "").strip()
+            cfg.oauth_client.client_secret = (args.client_secret or "").strip()
+
+    mutate_config(config_path, _apply_auth_cfg, repo_root=repo_root)
 
 
 def _build_auth_argv(
@@ -1272,7 +1513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     json_mode = _has_json_flag(raw_argv)
     pre_data_dir, pre_config_path, pre_cmd = _extract_pre_global_flags(raw_argv)
 
-    repo_root = resolve_repo_root()
+    repo_root = _detect_source_root()
     pre_resolved_data = resolve_data_dir(pre_data_dir, repo_root=repo_root)
     pre_resolved_cfg = resolve_config_path(pre_config_path, data_dir=pre_resolved_data, repo_root=repo_root)
     known_secrets = _collect_known_secrets(pre_resolved_cfg, repo_root)
@@ -1326,6 +1567,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if command == "auth":
             from antigravity_chrome_sync import auth as auth_mod
 
+            validated_auth_proxy: str | None = None
+            if args.proxy_url is not None:
+                validated_auth_proxy = validate_proxy_url(args.proxy_url, path=config_path)
+
             auth_argv = _build_auth_argv(
                 args,
                 cli_data_dir=cli_data_dir,
@@ -1334,12 +1579,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_path=config_path,
             )
             if not json_mode:
-                return auth_mod.main(auth_argv, repo_root=repo_root)
+                auth_rc = auth_mod.main(auth_argv, repo_root=repo_root)
+                if auth_rc == 0:
+                    _persist_auth_overrides(
+                        args,
+                        config_path=config_path,
+                        repo_root=repo_root,
+                        validated_proxy=validated_auth_proxy,
+                    )
+                return auth_rc
 
+            real_stderr = sys.stderr
             out_buf = io.StringIO()
             err_buf = io.StringIO()
-            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                auth_rc = auth_mod.main(auth_argv, repo_root=repo_root)
+            tee_out = _RedactingTeeStream(real_stderr, out_buf, known_secrets)
+            tee_err = _RedactingTeeStream(real_stderr, err_buf, known_secrets)
+            auth_err_code: ErrorCode | None = None
+            with contextlib.redirect_stdout(tee_out), contextlib.redirect_stderr(tee_err):
+                if (
+                    getattr(auth_mod.main, "__module__", "") == "antigravity_chrome_sync.auth"
+                    and hasattr(auth_mod, "run_auth_flow")
+                ):
+                    auth_rc, auth_err_code = auth_mod.run_auth_flow(auth_argv, repo_root=repo_root)
+                else:
+                    auth_rc = auth_mod.main(auth_argv, repo_root=repo_root)
+                tee_out.flush()
+                tee_err.flush()
 
             for secret in _collect_known_secrets(config_path, repo_root):
                 if secret not in known_secrets:
@@ -1349,6 +1614,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             safe_out = redact_secrets(out_buf.getvalue().strip(), known_secrets)
             safe_err = redact_secrets(err_buf.getvalue().strip(), known_secrets)
             if auth_rc == 0:
+                _persist_auth_overrides(
+                    args,
+                    config_path=config_path,
+                    repo_root=repo_root,
+                    validated_proxy=validated_auth_proxy,
+                )
                 _emit_json(
                     CliResult.success(
                         "auth",
@@ -1356,9 +1627,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
                 return 0
+
             err_msg = safe_err or safe_out or "Google Drive OAuth authorization failed"
+            fail_code: ErrorCode | str = (
+                ErrorCode.RCLONE_NOT_FOUND
+                if (
+                    auth_err_code == ErrorCode.RCLONE_NOT_FOUND
+                    or "rclone executable not found" in err_msg.lower()
+                )
+                else "DRIVE_AUTH_FAILED"
+            )
             logger.log("cli_error", status="error", level="ERROR", message=err_msg)
-            _emit_json(CliResult.failure("auth", "DRIVE_AUTH_FAILED", err_msg, details={}))
+            _emit_json(CliResult.failure("auth", fail_code, err_msg, details={}))
             return 1
 
         # Validate config & proxy_url upfront except for doctor and `init --force`
@@ -1379,6 +1659,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                     repo_root=repo_root,
                     warnings=warnings,
                 )
+            elif command == "install-rclone":
+                from antigravity_chrome_sync.rclone_installer import install_managed_rclone
+
+                effective_proxy = (
+                    validate_proxy_url(args.proxy_url, path=config_path)
+                    if args.proxy_url is not None
+                    else (
+                        loaded_cfg.proxy_url
+                        if (loaded_cfg is not None and loaded_cfg.proxy_url)
+                        else (detect_env_proxy() or "")
+                    )
+                )
+                data = install_managed_rclone(
+                    data_dir=data_dir,
+                    proxy_url=effective_proxy,
+                    version=str(args.rclone_version or "latest"),
+                    force=bool(args.force),
+                )
+                if config_path.is_file():
+                    installed_exe = str(data["rclone_exe"])
+
+                    def _update_exe(cfg: Config) -> None:
+                        cfg.rclone_exe = installed_exe
+                        if args.proxy_url is not None:
+                            cfg.proxy_url = effective_proxy
+
+                    mutate_config(config_path, _update_exe, repo_root=repo_root)
             elif command == "doctor":
                 data = run_doctor(
                     config_path=config_path,
@@ -1389,16 +1696,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif command == "prompt":
                 clean_project = _validate_project_name(args.project)
                 cfg_for_prompt = loaded_cfg or load_config(config_path, repo_root=repo_root)
+                if (
+                    config_path.is_file()
+                    and cfg_for_prompt.projects
+                    and cfg_for_prompt.get_project(clean_project) is None
+                ):
+                    raise EngineError(
+                        ErrorCode.PROJECT_NOT_FOUND,
+                        f"Project '{clean_project}' not found",
+                        details={"name": clean_project},
+                    )
+                proj_cfg = cfg_for_prompt.get_project(clean_project)
                 st_for_prompt = load_state(data_dir / "state.json")
                 ps_for_prompt = st_for_prompt.projects.get(clean_project)
                 branch_for_prompt = ps_for_prompt.last_push_branch if ps_for_prompt else ""
-                prompt_text = render_relay_prompt(
+                effective_task = (args.task or "").strip()
+                if not effective_task and ps_for_prompt is not None:
+                    effective_task = str(getattr(ps_for_prompt, "last_push_note", "") or "").strip()
+
+                if proj_cfg is not None and Path(proj_cfg.path).expanduser().is_dir():
+                    mode_for_prompt = (
+                        "git-bundle" if is_git_repo(Path(proj_cfg.path).expanduser()) else "snapshot"
+                    )
+                elif (
+                    ps_for_prompt is not None
+                    and ps_for_prompt.last_push_at
+                    and not ps_for_prompt.last_push_commit
+                    and not ps_for_prompt.last_push_branch
+                ):
+                    mode_for_prompt = "snapshot"
+                else:
+                    mode_for_prompt = "git-bundle"
+
+                wip_for_prompt = bool(proj_cfg.include_wip) if (proj_cfg is not None and mode_for_prompt == "git-bundle") else False
+                prompt_text = _call_render_relay_prompt(
                     project_name=clean_project,
                     drive_root_folder=cfg_for_prompt.drive_root_folder,
                     bundle_name=f"{clean_project}-latest.zip",
                     branch=branch_for_prompt,
-                    task=args.task,
+                    task=effective_task,
                     lang=args.lang,
+                    mode=mode_for_prompt,
+                    wip_included=wip_for_prompt,
                 )
                 copied = copy_to_clipboard(prompt_text) if args.copy else False
                 if args.copy and not copied:
@@ -1406,6 +1745,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 data = {
                     "project": clean_project,
                     "lang": args.lang,
+                    "mode": mode_for_prompt,
                     "copied": copied,
                     "prompt": prompt_text,
                 }
@@ -1416,18 +1756,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 from antigravity_chrome_sync.web import run_web_server
 
-                web_res = run_web_server(
-                    host=args.host,
-                    port=args.port,
-                    open_browser=not bool(args.no_browser),
-                    data_dir=data_dir,
-                    config_path=config_path,
-                    repo_root=repo_root,
-                )
+                bound_info: dict[str, Any] = {"host": args.host, "port": args.port}
+
+                def _on_web_listening(info: Mapping[str, Any]) -> None:
+                    bound_info.update(info)
+                    logger.log(
+                        "web_listening",
+                        status="info",
+                        message=f"Web console listening on {info.get('url', '')}",
+                        extra=dict(info),
+                    )
+
+                try:
+                    web_res = run_web_server(
+                        host=args.host,
+                        port=args.port,
+                        open_browser=False if json_mode else (not bool(args.no_browser)),
+                        data_dir=data_dir,
+                        config_path=config_path,
+                        repo_root=repo_root,
+                        out_stream=io.StringIO() if json_mode else None,
+                        on_listening=_on_web_listening,
+                    )
+                except ValueError as exc:
+                    raise _CliArgError(str(exc)) from exc
                 data = (
                     dict(web_res)
                     if isinstance(web_res, Mapping)
-                    else {"host": args.host, "port": args.port, "stopped": True}
+                    else {**bound_info, "stopped": True}
                 )
             else:
                 engine = HandoffEngine(
@@ -1494,21 +1850,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     bundle_name_val = str(
                         res.get("bundle_name") or drive_file.get("name") or f"{args.project}-latest.zip"
                     )
+                    cfg_after = load_config(config_path, repo_root=repo_root)
+                    relay_prompt = _call_render_relay_prompt(
+                        project_name=str(res.get("project") or args.project),
+                        drive_root_folder=cfg_after.drive_root_folder,
+                        bundle_name=bundle_name_val,
+                        branch=branch_val,
+                        task=args.note,
+                        lang=args.lang,
+                        mode=str(res.get("mode", "git-bundle") or "git-bundle"),
+                        wip_included=bool(res.get("wip_included", False)),
+                    )
                     data = {
                         **res,
                         "branch": branch_val,
                         "bundle_name": bundle_name_val,
+                        "relay_prompt": relay_prompt,
                     }
-                    if not json_mode:
-                        cfg_after = load_config(config_path, repo_root=repo_root)
-                        relay_prompt = render_relay_prompt(
-                            project_name=str(res.get("project") or args.project),
-                            drive_root_folder=cfg_after.drive_root_folder,
-                            bundle_name=bundle_name_val,
-                            branch=branch_val,
-                            task=args.note,
-                            lang="zh",
-                        )
                 elif command == "pull":
                     res = engine.pull(project_name=args.project, dry_run=args.dry_run)
                     data = _normalize_pull_data(res)
@@ -1556,6 +1914,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit_json(CliResult.success(command, data=data, warnings=warnings))
         else:
             _emit_human_success(command, data, warnings, relay_prompt=relay_prompt)
+        return 0
+
+    except _CliVersionExit:
+        if json_mode:
+            _emit_json(CliResult.success("version", data={"version": __version__}))
+        else:
+            _write_stdout(f"acsync {__version__}")
         return 0
 
     except _CliHelpExit as exc:

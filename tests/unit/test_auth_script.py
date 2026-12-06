@@ -461,3 +461,149 @@ def test_relative_config_rclone_paths_resolve_relative_to_project_root(
     assert captured_cmds[0][0] == str(fake_rclone.resolve())
     assert expected_conf.is_file()
     assert not (elsewhere_cwd / ".secrets" / "custom.conf").exists()
+
+
+def test_run_authorize_timeout_and_bundled_rclone_path_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = _load_auth_module()
+    sys_bin = tmp_path / "sys_bin"
+    sys_bin.mkdir()
+    sys_rclone = sys_bin / ("rclone.exe" if auth.os.name == "nt" else "rclone")
+    sys_rclone.write_bytes(b"exe")
+    monkeypatch.setenv("PATH", str(sys_bin))
+
+    # Non-existent bin/rclone(.exe) from config falls back to PATH rclone
+    resolved_fb = auth._resolve_rclone_binary(str(tmp_path / "missing_repo" / "bin" / "rclone.exe"), None, explicit=False)
+    assert resolved_fb is not None
+    assert resolved_fb.resolve() == sys_rclone.resolve()
+
+    # Explicit --rclone-exe pointing to non-existent path must NOT fall back
+    assert auth._resolve_rclone_binary(str(tmp_path / "missing_repo" / "bin" / "rclone.exe"), None, explicit=True) is None
+    assert auth._resolve_rclone_binary(str(tmp_path / "custom-nonexistent-rclone"), None, explicit=False) is None
+
+    # Installed wheel mode (repo_root=None) resolves relative rclone_conf against config_path.parent
+    data_dir = tmp_path / "installed_data"
+    data_dir.mkdir()
+    cfg_path = data_dir / "config.json"
+    cfg_path.write_text(
+        json.dumps({"rclone_exe": str(sys_rclone), "rclone_conf": "secrets/rclone.conf"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(auth, "_detect_source_root", lambda: None)
+    monkeypatch.setattr(auth, "PROJECT_ROOT", auth._DEFAULT_PROJECT_ROOT)
+
+    raw_token = '{"access_token":"ya29.inst123456789012345","refresh_token":"1//0gInst"}'
+
+    class _QuickProc:
+        def __init__(self, cmd, **kwargs) -> None:
+            assert kwargs.get("stdin") is subprocess.DEVNULL
+            self.stdout = io.StringIO(
+                "Paste the following into your remote machine --->\n"
+                f"{raw_token}\n"
+                "<---End paste\n"
+            )
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    def fake_verify_run(cmd, **kwargs):
+        assert kwargs.get("stdin") is subprocess.DEVNULL
+        assert kwargs.get("timeout") == 30.0
+        return subprocess.CompletedProcess(cmd, 0, stdout="Total: 15 GiB\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: _QuickProc(cmd, **kw))
+    monkeypatch.setattr(subprocess, "run", fake_verify_run)
+
+    rc, err_code = auth.run_auth_flow(["--config", str(cfg_path)])
+    assert rc == 0 and err_code is None
+    assert (data_dir / "secrets" / "rclone.conf").is_file()
+
+    # Hung rclone authorize times out cleanly via ACSYNC_AUTH_TIMEOUT_SEC
+    import threading
+
+    unblock = threading.Event()
+    killed = {"called": False}
+
+    class _BlockingStream:
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            unblock.wait(timeout=5.0)
+            raise StopIteration
+
+    class _HungProc:
+        def __init__(self, cmd, **kwargs) -> None:
+            self.stdout = _BlockingStream()
+
+        def kill(self) -> None:
+            killed["called"] = True
+            unblock.set()
+
+        def wait(self, timeout=None) -> int:
+            return -9
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: _HungProc(cmd, **kw))
+    monkeypatch.setenv("ACSYNC_AUTH_TIMEOUT_SEC", "0.1")
+    with pytest.raises(TimeoutError, match="timed out"):
+        auth.run_authorize({}, rclone_exe=sys_rclone)
+    assert killed["called"] is True
+
+    # Grandchild browser holding stdout open after <---End paste must NOT block run_authorize,
+    # and cancel_event aborts a waiting rclone authorize immediately.
+    monkeypatch.setenv("ACSYNC_AUTH_TIMEOUT_SEC", "5")
+    seen_urls: list[str] = []
+    cb_called = {"ok": False}
+
+    class _NeverClosingAfterEndPasteStream:
+        def __init__(self) -> None:
+            self._lines = iter([
+                "If your browser doesn't open automatically go to: http://127.0.0.1:53682/auth?state=abc\n",
+                "Paste the following into your remote machine --->\n",
+                f"{raw_token}\n",
+                "<---End paste\n",
+            ])
+
+        def __iter__(self):
+            return self
+
+        def __next__(self) -> str:
+            try:
+                return next(self._lines)
+            except StopIteration:
+                raise AssertionError("run_authorize should break immediately at <---End paste")
+
+        def close(self) -> None:
+            return
+
+    class _BrowserLeakProc:
+        def __init__(self, cmd, **kwargs) -> None:
+            self.stdout = _NeverClosingAfterEndPasteStream()
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: _BrowserLeakProc(cmd, **kw))
+    captured_tok_lines = auth.run_authorize(
+        {},
+        rclone_exe=sys_rclone,
+        open_browser=True,
+        on_auth_url=seen_urls.append,
+        on_callback_received=lambda: cb_called.__setitem__("ok", True),
+    )
+    assert captured_tok_lines == [raw_token]
+    assert seen_urls == ["http://127.0.0.1:53682/auth?state=abc"]
+    assert cb_called["ok"] is True
+
+    # Cancellation via cancel_event
+    unblock.clear()
+    killed["called"] = False
+    cancel_ev = threading.Event()
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: _HungProc(cmd, **kw))
+    threading.Timer(0.15, cancel_ev.set).start()
+    with pytest.raises(RuntimeError, match="cancelled"):
+        auth.run_authorize({}, rclone_exe=sys_rclone, timeout_sec=10.0, cancel_event=cancel_ev)
+    assert killed["called"] is True
+

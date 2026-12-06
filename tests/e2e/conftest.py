@@ -247,6 +247,9 @@ def e2e_env(
     env["FAKE_ORCA_STATE"] = str(orca_state_file)
     env["FAKE_ORCA_LOG"] = str(orca_log)
     env["PYTHONUTF8"] = "1"
+    env.pop("ACSYNC_DATA_DIR", None)
+    env.pop("ACSYNC_PROXY_URL", None)
+    env.pop("ACSYNC_PATH", None)
     env.pop("HANDOFF_DATA_DIR", None)
     env.pop("ORCA_CLI_COMMAND", None)
     env.pop("ORCA_TERMINAL_HANDLE", None)

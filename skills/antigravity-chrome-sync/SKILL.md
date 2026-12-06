@@ -33,7 +33,7 @@ Key fields in `data`:
 If `status` or `doctor` reports missing config or expired credentials:
 
 ```bash
-acsync init --json
+acsync init --install-rclone --json
 acsync doctor --json
 ```
 
@@ -63,10 +63,12 @@ acsync push \
   --project my-app \
   --note "Fix token expiry race in src/auth.py and add regression tests in tests/test_auth.py" \
   --include-wip \
+  --lang en \
   --json
 
-# Generate (or copy with --copy) the ready-to-paste Web Gemini relay prompt
-acsync prompt --project my-app --json
+# `data.relay_prompt` is already included in the `push --json` response!
+# You can also regenerate or copy the prompt anytime (defaults to the last push --note):
+acsync prompt --project my-app --lang en --copy --json
 ```
 
 4. Present the generated relay prompt to the user so they can paste it into Web Gemini (in any whitelisted Chrome profile or on mobile with the Google Drive extension enabled).

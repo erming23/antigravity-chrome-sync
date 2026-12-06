@@ -534,10 +534,10 @@ def test_t3_08_post_commit_hook_auto_pushes_capsule_with_context(e2e_env) -> Non
     assert add_res.payload["data"]["hook_installed"] is True
     hook_file = repo / ".git" / "hooks" / "post-commit"
     assert hook_file.is_file()
-    assert "handoff" in hook_file.read_text(encoding="utf-8").lower()
+    assert "antigravity-chrome-sync" in hook_file.read_text(encoding="utf-8").lower()
 
     (repo / "feature.py").write_text("def feat(): return 42\n", encoding="utf-8")
-    hook_env = {**e2e_env.env, "HANDOFF_DATA_DIR": str(e2e_env.data_dir)}
+    hook_env = {**e2e_env.env, "ACSYNC_DATA_DIR": str(e2e_env.data_dir)}
     subprocess.run(["git", "add", "feature.py"], cwd=str(repo), env=hook_env, check=True)
     subprocess.run(
         ["git", "commit", "-m", "hook trigger feat"],
@@ -618,6 +618,8 @@ def test_t3_10_auth_master_drive_custom_oauth_consumed_by_handoffctl(e2e_env) ->
             "cid-t3-10",
             "--client-secret",
             "csec-secret-t3-10",
+            "--proxy-url",
+            e2e_env.fake_drive.proxy_url,
         ],
         env=e2e_env.env,
         stdin=subprocess.DEVNULL,

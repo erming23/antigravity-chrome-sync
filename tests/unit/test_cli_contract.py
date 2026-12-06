@@ -103,7 +103,19 @@ def _run_inproc_cli(
 
 def test_cli_and_handoffctl_stdlib_only_and_zero_asserts() -> None:
     allowed_roots = set(sys.stdlib_module_names) | {"antigravity_chrome_sync"}
-    for path in (REPO_ROOT / "src" / "antigravity_chrome_sync" / "cli.py", HANDOFFCTL):
+    pkg_dir = REPO_ROOT / "src" / "antigravity_chrome_sync"
+    checked_paths = (
+        pkg_dir / "__init__.py",
+        pkg_dir / "__main__.py",
+        pkg_dir / "auth.py",
+        pkg_dir / "daemon.py",
+        pkg_dir / "doctor.py",
+        pkg_dir / "drive_client.py",
+        pkg_dir / "orca_bridge.py",
+        pkg_dir / "cli.py",
+        HANDOFFCTL,
+    )
+    for path in checked_paths:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             assert not isinstance(node, ast.Assert), f"assert found in {path}:{node.lineno}"
@@ -498,18 +510,20 @@ def test_integration_fixes_proxy_wip_bundle_and_daemon_resilience(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. BypassLocalProxyHandler ignores hostile NO_PROXY=* while preserving super().proxy_open spy
+    # 1. BypassLocalProxyHandler ignores hostile NO_PROXY=* without mutating os.environ
+    from antigravity_chrome_sync.proxy_env import BypassLocalProxyHandler
+
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("no_proxy", "*")
-    handler = build_urllib_proxy_handler("http://127.0.0.1:7890")
     spy_calls: list[str] = []
-    real_super = urllib.request.ProxyHandler.proxy_open
+    real_proxy_open = BypassLocalProxyHandler.proxy_open
 
-    def spy_super(self, req, proxy, type):  # noqa: A002
+    def spy_proxy_open(self, req, proxy, type):  # noqa: A002
         spy_calls.append(req.full_url)
-        return real_super(self, req, proxy, type)
+        return real_proxy_open(self, req, proxy, type)
 
-    monkeypatch.setattr(urllib.request.ProxyHandler, "proxy_open", spy_super)
+    monkeypatch.setattr(BypassLocalProxyHandler, "proxy_open", spy_proxy_open)
+    handler = build_urllib_proxy_handler("http://127.0.0.1:7890")
     req = urllib.request.Request("https://www.googleapis.com/drive/v3/files")
     handler.https_open(req)
     assert spy_calls == ["https://www.googleapis.com/drive/v3/files"]
@@ -715,4 +729,182 @@ def test_leading_hyphen_note_exclude_and_include_wip_pre_flags(
     assert rc_evil == 1
     assert res_evil["ok"] is False
     assert res_evil["code"] == "INVALID_PROJECT_NAME"
+
+
+def test_version_main_entrypoint_auth_json_persistence_and_push_prompt_ux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from antigravity_chrome_sync import __version__
+    import antigravity_chrome_sync.auth as auth_mod
+
+    # 1. python -m antigravity_chrome_sync --version (human and --json)
+    env = os.environ.copy()
+    src_path = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src_path}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
+
+    proc_json = subprocess.run(
+        [sys.executable, "-m", "antigravity_chrome_sync", "--version", "--json"],
+        cwd=str(tmp_path),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    ver_payload = json.loads(proc_json.stdout.strip())
+    assert ver_payload == {"ok": True, "command": "version", "data": {"version": __version__}, "warnings": []}
+
+    proc_human = subprocess.run(
+        [sys.executable, "-m", "antigravity_chrome_sync", "-V"],
+        cwd=str(tmp_path),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert proc_human.stdout.strip() == f"acsync {__version__}"
+
+    # 2. acsync auth --json returns RCLONE_NOT_FOUND when rclone is missing
+    data_dir = tmp_path / "auth_ux_rt"
+    rc_init, _, _ = _run_inproc_cli(["--data-dir", str(data_dir), "init", "--json"], monkeypatch)
+    assert rc_init == 0
+
+    rc_no_rc, res_no_rc, _ = _run_inproc_cli(
+        [
+            "--data-dir",
+            str(data_dir),
+            "auth",
+            "--rclone-exe",
+            str(tmp_path / "does_not_exist_rclone.exe"),
+            "--json",
+        ],
+        monkeypatch,
+    )
+    assert rc_no_rc == 1
+    assert res_no_rc["ok"] is False
+    assert res_no_rc["code"] == "RCLONE_NOT_FOUND"
+
+    # 3. acsync auth --json streams redacted OAuth URL to stderr AND persists proxy/remote/oauth overrides to config.json
+    fake_exe = tmp_path / "rclone.exe"
+    fake_exe.write_bytes(b"exe")
+    fake_conf = data_dir / "secrets" / "custom_rclone.conf"
+
+    def fake_auth_flow(argv: list[str] | None = None, *, repo_root: Path | None = None):
+        print("Please go to http://127.0.0.1:53682/auth?state=abc secret=GOCSPX-StreamSecret999", flush=True)
+        return 0, None
+
+    monkeypatch.setattr(auth_mod, "run_auth_flow", fake_auth_flow)
+    rc_auth_ok, res_auth_ok, err_auth_ok = _run_inproc_cli(
+        [
+            "--data-dir",
+            str(data_dir),
+            "auth",
+            "--rclone-exe",
+            str(fake_exe),
+            "--rclone-conf",
+            str(fake_conf),
+            "--remote-name",
+            "team_drive",
+            "--proxy-url",
+            "http://127.0.0.1:7890",
+            "--client-id",
+            "cid-persist-1",
+            "--client-secret",
+            "GOCSPX-StreamSecret999",
+            "--json",
+        ],
+        monkeypatch,
+    )
+    assert rc_auth_ok == 0 and res_auth_ok["ok"] is True
+    assert "http://127.0.0.1:53682/auth?state=abc" in err_auth_ok
+    assert "GOCSPX-StreamSecret999" not in err_auth_ok
+    assert "GOCSPX-StreamSecret999" not in json.dumps(res_auth_ok)
+
+    persisted_cfg = load_config(data_dir / "config.json")
+    assert persisted_cfg.proxy_url == "http://127.0.0.1:7890"
+    assert persisted_cfg.remote_name == "team_drive"
+    assert Path(persisted_cfg.rclone_conf) == fake_conf.resolve()
+    assert persisted_cfg.oauth_client.client_id == "cid-persist-1"
+    assert persisted_cfg.oauth_client.client_secret == "GOCSPX-StreamSecret999"
+
+    # 4. acsync push --lang en includes relay_prompt in JSON data; prompt enforces PROJECT_NOT_FOUND & falls back to last_push_note
+    snap_dir = tmp_path / "snap_proj"
+    snap_dir.mkdir()
+    (snap_dir / "doc.md").write_text("# Snapshot\n", encoding="utf-8")
+
+    class _MockDrive:
+        def ensure_project_folders(self, name: str) -> dict[str, str]:
+            return {"root_id": "r1", "project_id": "p1", "applied_id": "a1"}
+
+        def upload_file(self, local_path: Path, folder_id: str, remote_name: str, project_name: str | None = None) -> DriveFile:
+            return DriveFile(id="f1", name=remote_name, size=Path(local_path).stat().st_size, parents=[folder_id])
+
+    monkeypatch.setattr(HandoffEngine, "_get_drive_client", lambda self, cfg: _MockDrive())
+
+    _run_inproc_cli(["--data-dir", str(data_dir), "projects", "add", "--name", "snap-p", "--path", str(snap_dir), "--json"], monkeypatch)
+    rc_push_en, res_push_en, _ = _run_inproc_cli(
+        ["--data-dir", str(data_dir), "push", "--project", "snap-p", "--note", "Polish docs", "--lang", "en", "--json"],
+        monkeypatch,
+    )
+    assert rc_push_en == 0
+    assert "relay_prompt" in res_push_en["data"]
+    assert "Polish docs" in res_push_en["data"]["relay_prompt"]
+    assert "Continue development" in res_push_en["data"]["relay_prompt"]
+
+    # Unknown project when cfg.projects is populated -> PROJECT_NOT_FOUND
+    rc_bad_p, res_bad_p, _ = _run_inproc_cli(
+        ["--data-dir", str(data_dir), "prompt", "--project", "typo-proj", "--json"],
+        monkeypatch,
+    )
+    assert rc_bad_p == 1 and res_bad_p["code"] == "PROJECT_NOT_FOUND"
+
+    # Registered project with empty --task falls back to last_push_note and detects snapshot mode
+    st = load_state(data_dir / "state.json")
+    st.get_or_create_project("snap-p").last_push_note = "Saved note from last push"
+    save_state(data_dir / "state.json", st)
+
+    rc_pr, res_pr, _ = _run_inproc_cli(
+        ["--data-dir", str(data_dir), "prompt", "--project", "snap-p", "--json"],
+        monkeypatch,
+    )
+    assert rc_pr == 0
+    assert res_pr["data"]["mode"] == "snapshot"
+    assert "Saved note from last push" in res_pr["data"]["prompt"]
+
+    # 5. Tri-state --include-wip false / true & --bundle-all false override project defaults cleanly,
+    #    and web --host 0.0.0.0 --json fails with rc=2 INVALID_ARGUMENT and pure single-line JSON stdout.
+    rc_tog_wip, res_tog_wip, _ = _run_inproc_cli(
+        ["--data-dir", str(data_dir), "projects", "toggle", "--name", "snap-p", "--include-wip", "--json"],
+        monkeypatch,
+    )
+    assert rc_tog_wip == 0 and res_tog_wip["data"]["project"]["include_wip"] is True
+
+    rc_push_wip_off, res_push_wip_off, _ = _run_inproc_cli(
+        [
+            "--data-dir",
+            str(data_dir),
+            "push",
+            "--project",
+            "snap-p",
+            "--include-wip",
+            "false",
+            "--bundle-all",
+            "false",
+            "--json",
+        ],
+        monkeypatch,
+    )
+    assert rc_push_wip_off == 0 and res_push_wip_off["ok"] is True
+
+    rc_bad_web_host, res_bad_web_host, _ = _run_inproc_cli(
+        ["--data-dir", str(data_dir), "web", "--host", "0.0.0.0", "--json"],
+        monkeypatch,
+    )
+    assert rc_bad_web_host == 2
+    assert res_bad_web_host["code"] == "INVALID_ARGUMENT"
+
 

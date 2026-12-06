@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文** · [架构与安全设计](docs/architecture.md) · [AI Agent 技能指南](skills/antigravity-chrome-sync/SKILL.md)
 
-[![CI](https://github.com/your-org/antigravity-chrome-sync/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![CI](https://github.com/erming23/antigravity-chrome-sync/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20%2B%20rclone)-brightgreen.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -89,7 +89,8 @@ flowchart LR
 
 1. **Python `>= 3.10`**
 2. **Git**（`git --version`）
-3. **`rclone`**（[官方下载页](https://rclone.org/downloads/)）：
+3. **`rclone`** —— 既可直接用 `acsync install-rclone`（或 `acsync init --install-rclone`）一键自动下载并做 SHA-256 校验安装到私有目录（免管理员权限、免手动配环境变量），也可通过系统包管理器安装（[官方下载页](https://rclone.org/downloads/)）：
+   - **一键自动安装（全平台通用，推荐新手）**：`acsync install-rclone`
    - **Windows**：`winget install Rclone.Rclone`
    - **macOS**：`brew install rclone`
    - **Linux**：`sudo apt install rclone`（或 `curl https://rclone.org/install.sh | sudo bash`）
@@ -97,17 +98,18 @@ flowchart LR
 ### 安装命令
 
 ```bash
-git clone https://github.com/your-org/antigravity-chrome-sync.git
+git clone https://github.com/erming23/antigravity-chrome-sync.git
 cd antigravity-chrome-sync
 
-# 推荐：使用 pipx 独立安装全局命令
+# 推荐：使用 pipx 或 uv 独立安装全局命令
 pipx install .
+# 或：uv tool install .
 
 # 或在虚拟环境中以可编辑模式安装
 pip install -e .
 ```
 
-安装后会自动注册简短主命令 `acsync` 以及完整别名 `antigravity-chrome-sync`。
+安装后会自动注册简短主命令 `acsync`、完整别名 `antigravity-chrome-sync` 以及模块入口 `python -m antigravity_chrome_sync`，可通过 `acsync --version` 验证安装。
 
 ---
 
@@ -116,12 +118,12 @@ pip install -e .
 ### 1. 初始化配置并授权主 Google Drive 账号
 
 ```bash
-# 初始化配置文件并检查本机环境
-acsync init
+# 初始化配置文件（若本机尚未安装 rclone，加上 --install-rclone 即可一键自动下载官方版）
+acsync init --install-rclone
 
-# 为主云盘账号执行一次性浏览器 OAuth 授权
+# 为主云盘账号执行一次性 OAuth 授权（加 --open-browser 自动唤起浏览器，或手动打开终端打印的授权链接）
 # （推荐搭配自定义 --client-id / --client-secret 独享 API 配额，详见下文）
-acsync auth
+acsync auth --open-browser
 
 # 全面自检 git、rclone、代理连通性与 OAuth 令牌健康度
 acsync doctor
@@ -194,24 +196,26 @@ acsync status --json
 
 | 命令 | 功能说明 |
 | :--- | :--- |
-| `acsync init` | 初始化配置目录与 `config.json`，检查基础依赖环境 |
-| `acsync auth` | 通过 `rclone` 完成主 Google Drive 账号的一次性 OAuth 授权 |
-| `acsync doctor` | 诊断 `git`、`rclone`、网络代理配置与云盘 OAuth 令牌可用性 |
+| `acsync --version` (`-V`) | 查看当前已安装的 `acsync` 版本号（支持 `--json`） |
+| `acsync init [--install-rclone]` | 初始化配置目录与 `config.json`，可选自动下载官方 `rclone` |
+| `acsync install-rclone` | 自动下载并经 SHA-256 校验安装官方 `rclone` 至 `<data_dir>/bin/`（免手配 PATH） |
+| `acsync auth` | 通过 `rclone` 完成主 Google Drive 账号的一次性 OAuth 授权（支持 `--open-browser`、`--proxy-url`） |
+| `acsync doctor [--offline]` | 诊断 `git`、`rclone`、网络代理配置与云盘 OAuth 令牌可用性 |
 | `acsync status` | 查看全局接力棒租约状态、待验收 Worktree、白名单账号与守护进程状态 |
 | `acsync accounts add --email <addr>` | 将 Chrome 子账号邮箱加入本地白名单 |
 | `acsync accounts remove --email <addr>` | 从本地白名单移除指定子账号邮箱 |
 | `acsync accounts list` | 查看白名单子账号列表及上次权限同步时间 |
 | `acsync accounts sync-perms [--project <name>]` | 静默同步云盘目录 `writer` 权限（`sendNotificationEmail=false`，自动收回已删账号权限） |
-| `acsync projects add --name <name> --path <dir>` | 注册本地 Git 仓库或目录（支持 `--trigger`、`--include-wip`、`--bundle-all`、`--exclude`） |
+| `acsync projects add --name <name> --path <dir>` | 注册本地 Git 仓库或目录（支持 `--trigger`、`--include-wip`、`--bundle-all`、`--exclude`、`--default-worktree`） |
 | `acsync projects list` | 列出所有已注册项目、当前租约状态与钩子安装情况 |
-| `acsync projects toggle --name <name> ...` | 修改项目 `--enabled`、`--trigger`、`--include-wip`、`--bundle-all` 或 `--default-worktree` |
+| `acsync projects toggle --name <name> ...` | 修改项目 `--enabled <true\|false>`、`--trigger <manual\|post-commit>`、`--include-wip <true\|false>`、`--bundle-all <true\|false>` 或 `--default-worktree` |
 | `acsync projects remove --name <name>` | 移除受管项目（若装有 `post-commit` 钩子会自动清理对应片段） |
-| `acsync push --project <name> [options]` | 扫描密钥、打包胶囊（支持 `--note`、`--include-wip`、`--worktree`）、上传 `<project>-latest.zip` 并打印接力口令 |
-| `acsync prompt --project <name> [--copy]` | 随时生成（并可通过 `--copy` 复制）指定项目的 Web Gemini 接力口令 |
+| `acsync push --project <name> [options]` | 扫描密钥、打包胶囊（支持 `--note`、`--include-wip`、`--bundle-all`、`--worktree`、`--lang zh\|en`）、上传 `<project>-latest.zip` 并打印接力口令 |
+| `acsync prompt --project <name> [options]` | 随时生成指定项目的 Web Gemini 接力口令（支持 `--task <text>`、`--lang zh\|en`、`--copy`） |
 | `acsync pull [--project <name>] [--dry-run]` | 拉取 `<project>-from-gemini-*.zip` 落地至独立 Worktree，并将云端包归档至 `applied/` |
 | `acsync merge --project <name> --worktree <path>` | 将验收通过的 Worktree 合入 `--target-branch`（默认原分支），加 `--cleanup` 自动回收临时目录 |
 | `acsync cleanup-worktree --project <name> --worktree <path>` | 放弃并清理未合并的临时回传 Worktree（加 `--delete-branch` 一并删除临时分支） |
-| `acsync web [--port 8765]` | *（按需可选）* 启动仅绑定本机回环（`127.0.0.1`）的轻量可视化控制台 |
+| `acsync web [--port 8765] [--no-browser]` | *（按需可选）* 启动仅绑定本机回环（`127.0.0.1`）的轻量可视化控制台 |
 | `acsync daemon start\|stop\|status` | *（按需可选）* 启动/停止/查看后台低频自动拉取守护进程（`--interval <sec>`） |
 
 ---
@@ -271,18 +275,18 @@ acsync auth \
   --client-secret "GOCSPX-example-secret-value"
 ```
 
-*（提示：若 OAuth 同意屏幕保持在 Testing 测试模式，Google 每 7 天会使 refresh token 过期一次；个人自用应用可在同意屏幕点击「发布应用 / Publish app」切至生产状态而无需提交敏感范围审核，或当 `acsync doctor` 提示 `TOKEN_EXPIRED` 时重新执行一次 `acsync auth`。）*
+*（提示：若 OAuth 同意屏幕保持在 Testing 测试模式，Google 每 7 天会使 refresh token 过期一次；个人自用应用可在同意屏幕点击「发布应用 / Publish app」切至生产状态而无需提交敏感范围审核，或当 `acsync doctor` 提示令牌失效 / `DRIVE_AUTH_FAILED` 时重新执行一次 `acsync auth`。）*
 
 ### 网络代理配置（`--proxy-url` 与默认直连）
 
 - **默认直连**：默认配置下 `proxy_url` 为空字符串 `""`（直接连接 Google 服务），并自动清理环境中残留的 `ALL_PROXY`，避免标准库 HTTP 请求因意外代理变量报错。
-- **显式配置本地代理**：若本机需要通过代理访问 Google Drive（例如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`），可在授权时通过 `--proxy-url` 传入，或在 `config.json` 中设置 `"proxy_url": "http://127.0.0.1:7890"`：
+- **显式配置本地代理**：若本机需要通过代理访问 Google Drive（例如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`），可在初始化或授权时通过 `--proxy-url` 传入（若 `config.json` 已存在会自动持久化保存）：
 
 ```bash
-acsync auth --proxy-url http://127.0.0.1:7890
+acsync auth --proxy-url http://127.0.0.1:7890 --open-browser
 ```
 
-- **本机回环自动免代理**：无论外部环境变量如何设置，`acsync` 都会强制为 `127.0.0.1` 与 `localhost` 启用直连绕行（`NO_PROXY=127.0.0.1,localhost`），确保本地 OAuth 授权回调（`127.0.0.1:53682`）与本地 `acsync web` 面板永远不会被代理劫持。
+- **本机回环自动免代理**：无论外部环境变量如何设置，`acsync` 都会强制为 `127.0.0.1`、`localhost` 与 `::1` 启用直连绕行，确保本地 OAuth 授权回调（`127.0.0.1:53682`）与本地 `acsync web` 面板永远不会被代理劫持。
 
 ---
 
@@ -298,10 +302,10 @@ acsync auth --proxy-url http://127.0.0.1:7890
 
 ```bash
 pip install -e ".[dev]"
-pytest tests/unit tests/integration -q
+pytest tests/unit tests/integration tests/e2e -q
 ```
 
-仓库内的 `examples/parkour-demo/` 目录附带了一个零外部依赖的纯静态网页跑酷小游戏示例，可用于安全体验完整的「本地 ↔ Web Gemini」端到端接力闭环。
+仓库内的 [`examples/parkour-demo/`](examples/parkour-demo/README.md) 目录附带了一个零外部依赖的纯静态网页跑酷小游戏示例，将其复制到独立临时文件夹并执行 `git init` 即可安全体验完整的「本地 ↔ Web Gemini」端到端接力闭环。贡献指南与安全漏洞上报说明请参阅 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`SECURITY.md`](SECURITY.md)。
 
 ---
 

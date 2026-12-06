@@ -87,7 +87,7 @@ def test_t2_f1_01_auth_master_drive_missing_rclone_exe(e2e_env) -> None:
 def test_t2_f1_02_auth_master_drive_empty_token_block(e2e_env) -> None:
     _, iso_script, iso_conf = _copy_isolated_auth_repo(e2e_env)
     proc = subprocess.run(
-        [sys.executable, str(iso_script)],
+        [sys.executable, str(iso_script), "--proxy-url", e2e_env.fake_drive.proxy_url],
         env={**e2e_env.env, "FAKE_RCLONE_MODE": "authorize_empty"},
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -108,7 +108,7 @@ def test_t2_f1_03_auth_master_drive_malformed_token_preserves_existing_conf(e2e_
     iso_conf.parent.mkdir(parents=True, exist_ok=True)
     iso_conf.write_text("[gdrive_master]\ntype = drive\nscope = drive\ntoken = VALID\n", encoding="utf-8")
     proc = subprocess.run(
-        [sys.executable, str(iso_script)],
+        [sys.executable, str(iso_script), "--proxy-url", e2e_env.fake_drive.proxy_url],
         env={**e2e_env.env, "FAKE_RCLONE_MODE": "authorize_bad_token"},
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -128,7 +128,7 @@ def test_t2_f1_03_auth_master_drive_malformed_token_preserves_existing_conf(e2e_
 def test_t2_f1_04_auth_master_drive_about_network_error(e2e_env) -> None:
     _, iso_script, _ = _copy_isolated_auth_repo(e2e_env)
     proc = subprocess.run(
-        [sys.executable, str(iso_script)],
+        [sys.executable, str(iso_script), "--proxy-url", e2e_env.fake_drive.proxy_url],
         env={**e2e_env.env, "FAKE_RCLONE_MODE": "about_fail"},
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -1049,7 +1049,7 @@ def test_t2_f10_05_daemon_survives_parent_cli_exit_until_stop(e2e_env) -> None:
 
 
 # ===========================================================================
-# F11 — contractVersion: 1 零交互 --json CLI 契约 (5 Tests)
+# F11 — 零交互 --json CLI 契约 (5 Tests)
 # ===========================================================================
 
 
