@@ -1,0 +1,391 @@
+/* 晴空折纸屋顶跑酷 v2.1 样式表：低眩光豆沙护眼底色 + 多主题静态适配 */
+:root,
+body[data-page-theme="mist"] {
+  --paper-bg: #eaeee9;
+  --card-bg: #f4f6f3;
+  --ink-main: #243339;
+  --ink-muted: #5a6d73;
+  --sky-border: #bfd0cc;
+  --sky-soft: #dae5e2;
+  --horizon-warm: #d4dfdb;
+  --persimmon: #d9653b;
+  --amber-gold: #c98818;
+  --teal-wind: #1f8a7c;
+  --roof-slate: #2f434a;
+}
+
+body[data-page-theme="day"] {
+  --paper-bg: #f1efe9;
+  --card-bg: #faf9f6;
+  --ink-main: #1f2d3a;
+  --ink-muted: #5b6d7f;
+  --sky-border: #c5d6e6;
+  --sky-soft: #dfeaf5;
+  --horizon-warm: #eae3d5;
+  --persimmon: #e06539;
+  --amber-gold: #d18c16;
+  --teal-wind: #1e9282;
+  --roof-slate: #2b3c4d;
+}
+
+body[data-page-theme="night"] {
+  --paper-bg: #16202b;
+  --card-bg: #1f2c3b;
+  --ink-main: #e4ebf2;
+  --ink-muted: #96acc2;
+  --sky-border: #31465d;
+  --sky-soft: #233548;
+  --horizon-warm: #1c2938;
+  --roof-slate: #d4e2ef;
+}
+
+body[data-page-theme="sunset"] {
+  --paper-bg: #f3eae3;
+  --card-bg: #faf4ef;
+  --ink-main: #2b2533;
+  --ink-muted: #6c6178;
+  --sky-border: #dec2b4;
+  --sky-soft: #f2ded2;
+  --horizon-warm: #edd6c6;
+  --roof-slate: #383046;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px 20px;
+  background-color: var(--paper-bg);
+  color: var(--ink-main);
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+  transition: background-color 0.35s ease, color 0.3s ease;
+}
+
+.stage-shell {
+  width: 100%;
+  max-width: 960px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hud-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 2px;
+}
+
+.brand-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand-block h1 {
+  margin: 0;
+  font-size: 1.42rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  color: var(--roof-slate);
+}
+
+.version-badge {
+  display: inline-block;
+  padding: 3px 11px;
+  border-radius: 999px;
+  background-color: var(--sky-soft);
+  border: 1.5px solid var(--sky-border);
+  color: var(--roof-slate);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.Quick-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pill-btn {
+  appearance: none;
+  border: 1.5px solid var(--sky-border);
+  background-color: var(--card-bg);
+  color: var(--ink-main);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.pill-btn:hover {
+  border-color: var(--persimmon);
+}
+
+.pill-btn:active {
+  transform: scale(0.97);
+}
+
+.pill-btn--active {
+  background-color: var(--sky-soft);
+  border-color: var(--teal-wind);
+  color: var(--teal-wind);
+}
+
+.score-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.score-item {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.score-label {
+  font-size: 0.84rem;
+  color: var(--ink-muted);
+}
+
+.score-num {
+  font-size: 1.32rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-main);
+}
+
+.score-num--accent {
+  color: var(--persimmon);
+}
+
+.score-num--star {
+  color: var(--amber-gold);
+}
+
+.score-num--combo {
+  color: var(--teal-wind);
+}
+
+/* 局内挑战与御风能量状态条 */
+.status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 11px;
+  background-color: var(--card-bg);
+  border: 1.5px solid var(--sky-border);
+}
+
+.quest-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.quest-tag {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background-color: var(--sky-soft);
+  color: var(--ink-main);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.quest-text {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--ink-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mini-track {
+  width: 78px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: rgba(120, 145, 160, 0.22);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.mini-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e09f2d, var(--persimmon));
+  transition: width 0.2s ease;
+}
+
+.dash-meter {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1.5px solid var(--sky-border);
+  background-color: transparent;
+  color: var(--ink-main);
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.12s ease;
+}
+
+.dash-meter--ready {
+  border-color: var(--teal-wind);
+  box-shadow: 0 0 0 3px rgba(31, 138, 124, 0.16);
+  background-color: rgba(31, 138, 124, 0.08);
+}
+
+.dash-meter--ready:hover {
+  transform: translateY(-1px);
+}
+
+.dash-label {
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.dash-track {
+  width: 108px;
+  height: 8px;
+  border-radius: 999px;
+  background-color: rgba(120, 145, 160, 0.24);
+  overflow: hidden;
+}
+
+.dash-fill {
+  display: block;
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #27a896, #38a8d8);
+  transition: width 0.15s ease;
+}
+
+.dash-pct {
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+  min-width: 38px;
+  text-align: right;
+  color: var(--teal-wind);
+}
+
+/* 画布外框 */
+.canvas-frame {
+  border-radius: 14px;
+  overflow: hidden;
+  border: 2px solid var(--sky-border);
+  box-shadow: 0 10px 24px rgba(27, 38, 50, 0.07);
+  background-color: var(--sky-soft);
+}
+
+#game-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 900 / 420;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+#game-canvas:focus-visible {
+  outline: 3px solid var(--persimmon);
+  outline-offset: -3px;
+}
+
+/* 底部动作栏与说明 */
+.controls-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.touch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.action-btn {
+  appearance: none;
+  flex: 1 1 160px;
+  max-width: 240px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1.5px solid var(--sky-border);
+  background-color: var(--card-bg);
+  color: var(--ink-main);
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  transition: transform 0.08s ease, border-color 0.2s ease, opacity 0.2s ease;
+}
+
+.action-btn:hover:not(:disabled) {
+  border-color: var(--persimmon);
+}
+
+.action-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.985);
+}
+
+.action-btn--accent {
+  border-color: var(--teal-wind);
+  color: var(--teal-wind);
+}
+
+.action-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.controls-hint {
+  margin: 0;
+  text-align: center;
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+
+.controls-bar kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  margin: 0 2px;
+  border-radius: 5px;
+  border: 1px solid var(--sky-border);
+  background-color: var(--card-bg);
+  color: var(--ink-main);
+  font-size: 0.82em;
+  font-weight: 700;
+}

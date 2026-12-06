@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>晴空屋顶跑酷 v2.1 · 静谧护眼畅玩版</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body data-page-theme="mist">
+  <main class="stage-shell">
+    <!-- 顶部标题、快捷设置与得分面板 -->
+    <header class="hud-bar">
+      <div class="brand-block">
+        <h1>晴空屋顶跑酷</h1>
+        <span id="version-badge" class="version-badge">当前版本：v2.1 静谧护眼畅玩版</span>
+      </div>
+
+      <div class="Quick-toggles" role="toolbar" aria-label="背景防晕与音效设置">
+        <button id="btn-comfort" type="button" class="pill-btn pill-btn--active" title="快捷键 V：切换静止远山 / 纯色极简 / 微风视差背景">
+          背景：静止远山
+        </button>
+        <button id="btn-theme" type="button" class="pill-btn" title="快捷键 N：切换豆沙护眼 / 晴空 / 黄昏 / 星夜配色">
+          配色：豆沙护眼
+        </button>
+        <button id="btn-sound" type="button" class="pill-btn" title="快捷键 M：开启或关闭清脆合成音效">
+          音效：开
+        </button>
+        <button id="btn-pause" type="button" class="pill-btn" title="快捷键 P：暂停或继续游戏">
+          暂停
+        </button>
+      </div>
+
+      <div class="score-group" aria-live="polite">
+        <div class="score-item">
+          <span class="score-label">连击</span>
+          <strong id="combo-value" class="score-num score-num--combo">x1</strong>
+        </div>
+        <div class="score-item">
+          <span class="score-label">金星</span>
+          <strong id="stars-value" class="score-num score-num--star">0</strong>
+        </div>
+        <div class="score-item">
+          <span class="score-label">当前得分</span>
+          <strong id="score-value" class="score-num">0</strong>
+        </div>
+        <div class="score-item">
+          <span class="score-label">最高记录</span>
+          <strong id="best-value" class="score-num score-num--accent">0</strong>
+        </div>
+      </div>
+    </header>
+
+    <!-- 局内挑战任务与御风冲刺能量条 -->
+    <section class="status-strip" aria-label="实时任务与能量状态">
+      <div class="quest-box">
+        <span class="quest-tag">局内挑战</span>
+        <span id="quest-text" class="quest-text">收集 8 颗折纸金星 (0/8)</span>
+        <div class="mini-track" aria-hidden="true">
+          <div id="quest-fill" class="mini-fill"></div>
+        </div>
+      </div>
+
+      <button id="btn-dash-meter" type="button" class="dash-meter" title="攒满后按 Shift / D 或点击此条释放无敌御风冲刺">
+        <span class="dash-label">御风能量</span>
+        <span class="dash-track">
+          <span id="dash-fill" class="dash-fill"></span>
+        </span>
+        <strong id="dash-text" class="dash-pct">0%</strong>
+      </button>
+    </section>
+
+    <!-- 游戏主画布区域 -->
+    <section class="canvas-frame">
+      <canvas
+        id="game-canvas"
+        width="900"
+        height="420"
+        tabindex="0"
+        aria-label="晴空屋顶跑酷游戏画布：空格/W/上键二段跳，S/下键滑铲与空中速降，Shift/D释放御风冲刺"
+      ></canvas>
+    </section>
+
+    <!-- 触控/鼠标快捷动作栏与键位说明 -->
+    <footer class="controls-bar">
+      <div class="touch-actions" aria-label="触屏与鼠标动作按钮">
+        <button id="act-jump" type="button" class="action-btn">
+          起跳 / 二段跳 <kbd>空格</kbd>
+        </button>
+        <button id="act-slide" type="button" class="action-btn">
+          滑铲 / 空中速降 <kbd>↓</kbd>
+        </button>
+        <button id="act-dash" type="button" class="action-btn action-btn--accent" disabled>
+          御风冲刺 <kbd>Shift</kbd>
+        </button>
+      </div>
+      <p class="controls-hint">
+        防晕提示：默认已锁定<strong>完全静止的柔雾远山背景</strong>与<strong>豆沙护眼恒定色温</strong>，按 <kbd>V</kbd> 可进一步切换<strong>纯色无远景极简背景</strong>；按 <kbd>N</kbd> 切换配色 · <kbd>M</kbd> 音效 · <kbd>P</kbd> 暂停。
+      </p>
+    </footer>
+  </main>
+
+  <script src="game.js"></script>
+</body>
+</html>
