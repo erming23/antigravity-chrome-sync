@@ -190,6 +190,7 @@ def _parse_expiry(raw: Any) -> datetime | None:
         return None
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
+    text = re.sub(r"(\.\d{6})\d{3,}(?=$|[+-]\d{2}:?\d{2}$)", r"\1", text)
     try:
         dt = datetime.fromisoformat(text)
     except ValueError:
@@ -299,9 +300,15 @@ class DriveClient:
 
     def _resolve_rclone_executable(self, raw_exe: str) -> Path:
         exe_name = "rclone.exe" if os.name == "nt" else "rclone"
+        fallback_names = (exe_name, "rclone.exe") if os.name != "nt" else (exe_name,)
         managed_cand = (
             (self._data_dir / "bin" / exe_name).resolve(strict=False)
             if self._data_dir is not None
+            else None
+        )
+        managed_windows_cand = (
+            (self._data_dir / "bin" / "rclone.exe").resolve(strict=False)
+            if os.name != "nt" and self._data_dir is not None
             else None
         )
         stripped = (raw_exe or "").strip()
@@ -313,6 +320,8 @@ class DriveClient:
                 if _is_default_bundled_rclone_path(stripped):
                     if managed_cand is not None and managed_cand.is_file():
                         return managed_cand
+                    if managed_windows_cand is not None and managed_windows_cand.is_file():
+                        return managed_windows_cand
                     sys_hit = _which_system_rclone()
                     if sys_hit is not None:
                         return sys_hit
@@ -325,6 +334,8 @@ class DriveClient:
                 if _is_default_bundled_rclone_path(stripped):
                     if managed_cand is not None and managed_cand.is_file():
                         return managed_cand
+                    if managed_windows_cand is not None and managed_windows_cand.is_file():
+                        return managed_windows_cand
                     sys_hit = _which_system_rclone()
                     if sys_hit is not None:
                         return sys_hit
@@ -335,10 +346,13 @@ class DriveClient:
                 return Path(found).resolve(strict=False)
             if stripped.lower() in {"rclone", "rclone.exe"} and managed_cand is not None and managed_cand.is_file():
                 return managed_cand
+            if stripped.lower() in {"rclone", "rclone.exe"} and managed_windows_cand is not None and managed_windows_cand.is_file():
+                return managed_windows_cand
             if self.repo_root is not None:
-                rel_candidate = (self.repo_root / candidate).resolve()
-                if rel_candidate.is_file():
-                    return rel_candidate
+                for name in fallback_names:
+                    rel_candidate = (self.repo_root / "bin" / name).resolve()
+                    if rel_candidate.is_file():
+                        return rel_candidate
             return (self._fallback_base_dir() / candidate).resolve(strict=False)
 
         resolved_default = resolve_default_rclone_exe(self.repo_root, data_dir=self._data_dir)
@@ -348,6 +362,11 @@ class DriveClient:
         sys_hit = _which_system_rclone()
         if sys_hit is not None:
             return sys_hit
+        if self.repo_root is not None:
+            for name in fallback_names:
+                bundled = (self.repo_root / "bin" / name).resolve()
+                if bundled.is_file():
+                    return bundled
         return default_path.resolve(strict=False)
 
     def _resolve_optional_path(self, raw_path: str) -> Path | None:

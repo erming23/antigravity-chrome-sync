@@ -117,7 +117,7 @@ def is_default_bundled_rclone_path(raw_exe: str) -> bool:
 
 def which_system_rclone() -> Path | None:
     """Locate rclone executable on system PATH if installed."""
-    names = ("rclone.exe", "rclone") if os.name == "nt" else ("rclone", "rclone.exe")
+    names = ("rclone.exe", "rclone") if os.name == "nt" else ("rclone",)
     for name in names:
         hit = shutil.which(name)
         if hit:
@@ -132,6 +132,17 @@ def resolve_default_rclone_exe(
 ) -> str:
     """Resolve portable default rclone executable without baking host PATH locations into config.json."""
     exe_name = "rclone.exe" if os.name == "nt" else "rclone"
+    if os.name != "nt":
+        windows_name = "rclone.exe"
+        if data_dir is not None:
+            managed_windows = Path(data_dir).expanduser().resolve(strict=False) / "bin" / windows_name
+            if managed_windows.is_file():
+                return str(managed_windows)
+        root = _normalize_effective_repo_root(repo_root)
+        if root is not None:
+            bundled_windows = root / "bin" / windows_name
+            if bundled_windows.is_file():
+                return str(bundled_windows)
     if data_dir is not None:
         managed = Path(data_dir).expanduser().resolve(strict=False) / "bin" / exe_name
         if managed.is_file():
@@ -154,9 +165,15 @@ def resolve_rclone_exe(
     """Resolve effective rclone executable path across explicit, managed, bundled, and PATH locations."""
     root = _normalize_effective_repo_root(repo_root) if repo_root is not None else None
     exe_name = "rclone.exe" if os.name == "nt" else "rclone"
+    fallback_names = ("rclone.exe", exe_name) if os.name != "nt" else (exe_name,)
     managed = (
         (Path(data_dir).expanduser().resolve(strict=False) / "bin" / exe_name)
         if data_dir is not None
+        else None
+    )
+    managed_windows = (
+        (Path(data_dir).expanduser().resolve(strict=False) / "bin" / "rclone.exe")
+        if os.name != "nt" and data_dir is not None
         else None
     )
 
@@ -181,27 +198,35 @@ def resolve_rclone_exe(
                 if rel_cwd.is_file():
                     return rel_cwd
             if not explicit and is_default_bundled_rclone_path(text):
-                if managed is not None and managed.is_file():
-                    return managed
-                return which_system_rclone()
+                return resolve_rclone_exe(
+                    exe_name,
+                    repo_root,
+                    data_dir=data_dir,
+                    explicit=explicit,
+                )
             return None
         which_hit = shutil.which(text)
         if which_hit:
             return Path(which_hit).resolve(strict=False)
-        if not explicit and text.lower() in {"rclone", "rclone.exe"} and managed is not None and managed.is_file():
-            return managed
-        if root is not None:
-            rel = (root / candidate).resolve()
-            if rel.is_file():
-                return rel
+        if not explicit and text.lower() in {"rclone", "rclone.exe"}:
+            if managed is not None and managed.is_file():
+                return managed
+            if root is not None:
+                bundled = (root / "bin" / exe_name).resolve()
+                if bundled.is_file():
+                    return bundled
+            return which_system_rclone()
         return None
 
     if managed is not None and managed.is_file():
         return managed
+    if managed_windows is not None and managed_windows.is_file():
+        return managed_windows
     if root is not None:
-        bundled = (root / "bin" / exe_name).resolve()
-        if bundled.is_file():
-            return bundled
+        for name in fallback_names:
+            bundled = (root / "bin" / name).resolve()
+            if bundled.is_file():
+                return bundled
     return which_system_rclone()
 
 

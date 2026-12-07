@@ -6,6 +6,7 @@ import base64
 import configparser
 import io
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -264,9 +265,15 @@ def test_main_backwards_compatible_no_args(
     fake_rclone = tmp_path / "bin" / "rclone.exe"
     fake_rclone.parent.mkdir()
     fake_rclone.write_bytes(b"exe")
+    if os.name != "nt":
+        fake_rclone.chmod(0o755)
     fake_conf = tmp_path / ".secrets" / "rclone.conf"
 
     monkeypatch.setattr(auth, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(auth._config_store, "_PACKAGE_PARENT_ROOT", tmp_path)
+    monkeypatch.setattr(auth._config_store, "_INITIAL_MODULE_FILE", str(tmp_path / "src" / "antigravity_chrome_sync" / "auth.py"))
+    monkeypatch.setattr(auth._config_store, "__file__", str(tmp_path / "src" / "antigravity_chrome_sync" / "config_store.py"))
+    monkeypatch.setattr(auth._config_store, "which_system_rclone", lambda: None)
     monkeypatch.delenv("ACSYNC_DATA_DIR", raising=False)
     monkeypatch.delenv("HANDOFF_DATA_DIR", raising=False)
 
@@ -472,6 +479,8 @@ def test_run_authorize_timeout_and_bundled_rclone_path_fallback(
     sys_bin.mkdir()
     sys_rclone = sys_bin / ("rclone.exe" if auth.os.name == "nt" else "rclone")
     sys_rclone.write_bytes(b"exe")
+    if os.name != "nt":
+        sys_rclone.chmod(0o755)
     monkeypatch.setenv("PATH", str(sys_bin))
 
     # Non-existent bin/rclone(.exe) from config falls back to PATH rclone
@@ -482,6 +491,11 @@ def test_run_authorize_timeout_and_bundled_rclone_path_fallback(
     # Explicit --rclone-exe pointing to non-existent path must NOT fall back
     assert auth._resolve_rclone_binary(str(tmp_path / "missing_repo" / "bin" / "rclone.exe"), None, explicit=True) is None
     assert auth._resolve_rclone_binary(str(tmp_path / "custom-nonexistent-rclone"), None, explicit=False) is None
+
+    if auth.os.name != "nt":
+        windows_style_shim = sys_bin / "rclone.exe"
+        windows_style_shim.write_bytes(b"exe")
+        assert auth._resolve_rclone_binary(str(windows_style_shim), None, explicit=True) == windows_style_shim
 
     # Installed wheel mode (repo_root=None) resolves relative rclone_conf against config_path.parent
     data_dir = tmp_path / "installed_data"
