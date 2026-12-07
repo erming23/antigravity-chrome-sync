@@ -166,23 +166,33 @@ def _get_process_create_time_ns(pid: int) -> int:
 
 def _is_macos_pid_zombie(pid: int) -> bool | None:
     """Return True for a zombie, False for a live PID, or None when unknown."""
-    try:
-        ps_result = subprocess.run(
-            ["/bin/ps", "-o", "stat=", "-p", str(pid)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            text=True,
-            timeout=1.0,
-        )
-    except (OSError, subprocess.SubprocessError):
+    def _probe_ps() -> tuple[int, str] | None:
+        try:
+            ps_result = subprocess.run(
+                ["/bin/ps", "-o", "stat=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                text=True,
+                timeout=2.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return ps_result.returncode, ps_result.stdout
+
+    probed = _probe_ps()
+    if probed is None:
+        probed = _probe_ps()
+    if probed is None:
         return None
-    if ps_result.returncode == 0 and ps_result.stdout.lstrip().startswith("Z"):
+
+    returncode, stdout = probed
+    if returncode == 0 and stdout.lstrip().startswith("Z"):
         return True
-    if ps_result.returncode != 0 and not ps_result.stdout.strip():
+    if returncode != 0 and not stdout.strip():
         return True
-    if ps_result.returncode == 0 and ps_result.stdout.strip():
+    if returncode == 0 and stdout.strip():
         return False
     return None
 
@@ -231,6 +241,18 @@ def is_pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _wait_for_pid_exit(pid: int, timeout_sec: float = 3.0) -> bool:
+    """Return True once a PID is confirmed not alive, bounded by ``timeout_sec``."""
+    if not isinstance(pid, int) or pid <= 0:
+        return True
+    deadline = time.monotonic() + max(0.1, timeout_sec)
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not is_pid_alive(pid)
 
 
 def _acquire_daemon_instance_lock(data_dir: Path) -> Any | None:
@@ -771,7 +793,7 @@ def stop_daemon(
         data_dir=resolved_data,
         expected_create_time_ns=recorded_ctime,
     )
-    stopped = not is_pid_alive(target_pid)
+    stopped = _wait_for_pid_exit(target_pid, 3.0)
     stop_file.unlink(missing_ok=True)
 
     with _daemon_lock(daemon_json):
