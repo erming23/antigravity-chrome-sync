@@ -707,11 +707,20 @@ def _wait_and_terminate_pid(
             return True
         time.sleep(0.05)
 
-    if _can_safely_signal_pid(pid, data_dir=data_dir, expected_create_time_ns=effective_ctime):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    if not _can_safely_signal_pid(pid, data_dir=data_dir, expected_create_time_ns=effective_ctime):
+        return False
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return False
+
+    kill_deadline = time.monotonic() + 1.5
+    while time.monotonic() < kill_deadline:
+        if not is_pid_alive(pid):
+            return True
+        time.sleep(0.05)
+
     return True
 
 
@@ -762,20 +771,21 @@ def stop_daemon(
         data_dir=resolved_data,
         expected_create_time_ns=recorded_ctime,
     )
+    stopped = not is_pid_alive(target_pid)
     stop_file.unlink(missing_ok=True)
 
     with _daemon_lock(daemon_json):
         final_status = load_daemon_status(daemon_json)
-        if final_status.pid == target_pid or not _is_daemon_lock_held(resolved_data):
+        if stopped and (final_status.pid == target_pid or not _is_daemon_lock_held(resolved_data)):
             final_status.pid = 0
             if hasattr(final_status, "create_time_ns"):
                 final_status.create_time_ns = 0
             save_daemon_status(daemon_json, final_status)
 
     return {
-        "running": False,
+        "running": not stopped,
         "was_running": True,
-        "stopped": True,
+        "stopped": stopped,
         "already_stopped": False,
         "stale_cleaned": False,
         "forced": forced,

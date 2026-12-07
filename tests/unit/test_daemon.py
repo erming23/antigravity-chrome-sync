@@ -20,6 +20,13 @@ import antigravity_chrome_sync.daemon as _daemon_module
 from antigravity_chrome_sync.models import Config, DaemonConfig, DaemonStatus
 
 
+def _wait_for_pid_exit(pid: int, timeout_sec: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline and is_pid_alive(pid):
+        time.sleep(0.05)
+    return not is_pid_alive(pid)
+
+
 def test_is_pid_alive_current_and_nonexistent() -> None:
     assert is_pid_alive(os.getpid()) is True
     assert is_pid_alive(0) is False
@@ -86,7 +93,7 @@ def test_daemon_detached_start_idempotent_status_and_stop(tmp_path: Path) -> Non
         assert stopped["running"] is False
         assert stopped["stopped"] is True
         assert stopped["already_stopped"] is False
-        assert is_pid_alive(spawned_pid) is False
+        assert _wait_for_pid_exit(spawned_pid) is True
 
         # Status after stop & idempotent second stop
         post_status = get_daemon_status(data_dir)
@@ -101,7 +108,7 @@ def test_daemon_detached_start_idempotent_status_and_stop(tmp_path: Path) -> Non
         if spawned_pid and is_pid_alive(spawned_pid):
             stop_daemon(data_dir, timeout_sec=3.0)
         if spawned_pid:
-            assert is_pid_alive(spawned_pid) is False
+            assert _wait_for_pid_exit(spawned_pid) is True
 
 
 def test_stale_pid_detection_and_replacement(tmp_path: Path) -> None:
@@ -133,9 +140,10 @@ def test_stale_pid_detection_and_replacement(tmp_path: Path) -> None:
         assert spawned_pid != 999_999_992
         assert is_pid_alive(spawned_pid) is True
     finally:
-        stop_daemon(data_dir, timeout_sec=5.0)
+        stop_result = stop_daemon(data_dir, timeout_sec=5.0)
+        assert stop_result["stopped"] is True
         if spawned_pid:
-            assert is_pid_alive(spawned_pid) is False
+            assert _wait_for_pid_exit(spawned_pid) is True
 
 
 def test_run_daemon_loop_records_poll_and_survives_errors(tmp_path: Path) -> None:
