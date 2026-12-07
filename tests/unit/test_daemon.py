@@ -16,6 +16,7 @@ from antigravity_chrome_sync.daemon import (
     start_daemon,
     stop_daemon,
 )
+import antigravity_chrome_sync.daemon as _daemon_module
 from antigravity_chrome_sync.models import Config, DaemonConfig, DaemonStatus
 
 
@@ -32,7 +33,9 @@ def test_is_pid_alive_macos_zombie_is_dead(monkeypatch) -> None:
         stdout = "Z\n"
 
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: _CompletedProcess())
-    assert _is_macos_pid_zombie(4242) is True
+    monkeypatch.setattr(_daemon_module, "_IS_MACOS", True)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
+    assert is_pid_alive(4242) is False
 
 
 def test_is_pid_alive_macos_live_process_is_alive(monkeypatch) -> None:
@@ -41,7 +44,9 @@ def test_is_pid_alive_macos_live_process_is_alive(monkeypatch) -> None:
         stdout = "S\n"
 
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: _CompletedProcess())
-    assert _is_macos_pid_zombie(4242) is False
+    monkeypatch.setattr(_daemon_module, "_IS_MACOS", True)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
+    assert is_pid_alive(4242) is True
 
 
 def test_daemon_detached_start_idempotent_status_and_stop(tmp_path: Path) -> None:

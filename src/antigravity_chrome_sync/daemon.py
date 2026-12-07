@@ -192,7 +192,7 @@ def is_pid_alive(pid: int) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
 
-    if os.name == "nt":
+    if os.name == "nt" and not _IS_MACOS:
         kernel32 = _get_win32_kernel32()
         handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
@@ -206,7 +206,7 @@ def is_pid_alive(pid: int) -> bool:
         finally:
             kernel32.CloseHandle(handle)
 
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and not _IS_MACOS:
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         except OSError:
