@@ -2,14 +2,32 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from tests.e2e.harness.win_shim import ShimBuilder, strip_orca_from_path
+_WIN_SHIM_PATH = Path(__file__).resolve().parents[1] / "e2e" / "harness" / "win_shim.py"
+_SHIM_MODULE_NAME = "_e2e_win_shim_under_test"
+
+
+def _load_win_shim():
+    spec = importlib.util.spec_from_file_location(_SHIM_MODULE_NAME, _WIN_SHIM_PATH)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load E2E shim helper from {_WIN_SHIM_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_SHIM_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_win_shim = _load_win_shim()
+ShimBuilder = _win_shim.ShimBuilder
+strip_orca_from_path = _win_shim.strip_orca_from_path
 
 
 def _make_target_py(path: Path) -> Path:
@@ -42,7 +60,8 @@ def test_make_exe_shim_builds_executable_shell_shim(
     assert shim == bin_dir / "rclone"
     content = shim.read_text(encoding="utf-8")
     assert content.startswith("#!/bin/sh\n")
-    assert 'exec "' in content
+    assert content.splitlines()[1].startswith("exec ")
+    assert str(bin_dir / "rclone_entry.py") in content
     assert "$@" in content
     assert (shim.stat().st_mode & stat.S_IXUSR) != 0
 
