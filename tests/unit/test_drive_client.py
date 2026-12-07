@@ -1479,6 +1479,8 @@ def test_write_rclone_token_preserves_0600_and_bundled_rclone_fallback(
     sys_bin.mkdir()
     sys_exe = sys_bin / ("rclone.exe" if os.name == "nt" else "rclone")
     sys_exe.write_bytes(b"stub")
+    if os.name != "nt":
+        sys_exe.chmod(0o755)
     monkeypatch.setenv("PATH", str(sys_bin))
 
     fb_client = DriveClient(
