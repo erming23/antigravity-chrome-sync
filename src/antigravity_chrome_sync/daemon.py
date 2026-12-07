@@ -41,6 +41,7 @@ _WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 0x00000102
 _POSIX_PROCESS_STATE_INDEX = 0
 _POSIX_ZOMBIE_STATE = "Z"
+_IS_MACOS = sys.platform == "darwin"
 
 _INSTANCE_LOCK_FILENAME = ".daemon.instance.lock"
 _MAX_DAEMON_LOG_BYTES = 5 * 1024 * 1024  # 5 MiB
@@ -163,12 +164,35 @@ def _get_process_create_time_ns(pid: int) -> int:
     return 0
 
 
+def _is_macos_pid_zombie(pid: int) -> bool | None:
+    """Return True for a zombie, False for a live PID, or None when unknown."""
+    try:
+        ps_result = subprocess.run(
+            ["/bin/ps", "-o", "stat=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            text=True,
+            timeout=1.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if ps_result.returncode == 0 and ps_result.stdout.lstrip().startswith("Z"):
+        return True
+    if ps_result.returncode != 0 and not ps_result.stdout.strip():
+        return True
+    if ps_result.returncode == 0 and ps_result.stdout.strip():
+        return False
+    return None
+
+
 def is_pid_alive(pid: int) -> bool:
     """Return True if a process with ``pid`` is currently alive (Windows WinDLL or POSIX)."""
     if not isinstance(pid, int) or pid <= 0:
         return False
 
-    if os.name == "nt":
+    if os.name == "nt" and not _IS_MACOS:
         kernel32 = _get_win32_kernel32()
         handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
@@ -182,7 +206,7 @@ def is_pid_alive(pid: int) -> bool:
         finally:
             kernel32.CloseHandle(handle)
 
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") and not _IS_MACOS:
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -193,6 +217,10 @@ def is_pid_alive(pid: int) -> bool:
                 fields = raw[rparen + 2 :].split()
                 if len(fields) > _POSIX_PROCESS_STATE_INDEX and fields[_POSIX_PROCESS_STATE_INDEX] == _POSIX_ZOMBIE_STATE:
                     return False
+
+    if _IS_MACOS:
+        if _is_macos_pid_zombie(pid) is True:
+            return False
 
     try:
         os.kill(pid, 0)

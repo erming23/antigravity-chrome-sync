@@ -1156,7 +1156,11 @@ def test_t1_f10_03_daemon_auto_pulls_and_archives_return_bundle(e2e_env) -> None
             break
         time.sleep(0.25)
     assert landed is True
+    deadline = time.monotonic() + 5.0
     st = e2e_env.read_state()["projects"]["projD"]
+    while time.monotonic() < deadline and st["lease_state"] != "pending_review":
+        time.sleep(0.25)
+        st = e2e_env.read_state()["projects"]["projD"]
     assert st["lease_state"] == "pending_review"
     assert len(st["pending_worktrees"]) == 1
     assert e2e_env.read_daemon()["last_poll_at"]
