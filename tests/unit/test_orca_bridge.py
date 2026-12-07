@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -116,9 +117,11 @@ def test_find_managed_repo_windows_normalization_and_kind_filter(tmp_path: Path)
     folder_only = tmp_path / "FolderProj"
     folder_only.mkdir()
 
-    # Mix forward slashes & case on Windows
-    mixed_repo_path = str(repo).replace("\\", "/").upper()
+    # Windows is case-insensitive; POSIX paths must keep their original casing.
+    mixed_repo_path = str(repo).replace("\\", "/")
     mixed_folder_path = str(folder_only).replace("\\", "/")
+    if os.name == "nt":
+        mixed_repo_path = mixed_repo_path.upper()
 
     def runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         return _cp(

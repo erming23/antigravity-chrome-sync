@@ -78,6 +78,8 @@ def commit_files(
         run_git(repo_dir, "add", "--", rel_path)
         if rel_path in exec_set:
             run_git(repo_dir, "update-index", "--chmod=+x", rel_path)
+            if os.name != "nt":
+                target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     run_git(repo_dir, "commit", "-m", message, "--allow-empty")
     return run_git(repo_dir, "rev-parse", "HEAD").stdout.strip()
 
