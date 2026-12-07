@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 from pathlib import Path
 
 from antigravity_chrome_sync.config_store import load_daemon_status, save_config, save_daemon_status
 from antigravity_chrome_sync.daemon import (
+    _is_macos_pid_zombie,
     get_daemon_status,
     is_pid_alive,
     run_daemon_loop,
@@ -22,6 +24,24 @@ def test_is_pid_alive_current_and_nonexistent() -> None:
     assert is_pid_alive(0) is False
     assert is_pid_alive(-1) is False
     assert is_pid_alive(999_999_991) is False
+
+
+def test_is_pid_alive_macos_zombie_is_dead(monkeypatch) -> None:
+    class _CompletedProcess:
+        returncode = 0
+        stdout = "Z\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: _CompletedProcess())
+    assert _is_macos_pid_zombie(4242) is True
+
+
+def test_is_pid_alive_macos_live_process_is_alive(monkeypatch) -> None:
+    class _CompletedProcess:
+        returncode = 0
+        stdout = "S\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: _CompletedProcess())
+    assert _is_macos_pid_zombie(4242) is False
 
 
 def test_daemon_detached_start_idempotent_status_and_stop(tmp_path: Path) -> None:

@@ -969,7 +969,13 @@ def test_async_drive_login_polling_bare_proxy_normalization_and_cancel(
     final_status: dict[str, Any] = {}
     while time.monotonic() < deadline:
         _, final_status = client.get_json("/api/status")
-        if not final_status["auth_job"]["running"] and final_status["auth_job"]["job_id"] == job_id:
+        if (
+            not final_status["auth_job"]["running"]
+            and final_status["auth_job"]["job_id"] == job_id
+            and final_status["auth_job"]["phase"] == "succeeded"
+            and final_status["credentials_configured"] is True
+            and final_status["token_health"]["valid"] is True
+        ):
             break
         time.sleep(0.05)
 
