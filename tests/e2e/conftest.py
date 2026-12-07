@@ -98,7 +98,10 @@ class E2EEnv:
         return self.orca_exe
 
     def disable_orca(self) -> None:
-        for candidate in (self.bin_dir / "orca.exe", self.bin_dir / "orca.cmd", self.bin_dir / "orca_entry.py"):
+        candidates = [self.bin_dir / "orca.exe", self.bin_dir / "orca.cmd", self.bin_dir / "orca_entry.py"]
+        if os.name != "nt":
+            candidates.append(self.bin_dir / "orca")
+        for candidate in candidates:
             if candidate.exists():
                 candidate.unlink()
         self.orca_exe = None

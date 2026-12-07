@@ -1,8 +1,9 @@
-"""Windows .exe shim builder via .NET 4.0 csc.exe (with .cmd fallback) and PATH helpers."""
+"""Cross-platform CLI shim builder and PATH helpers for E2E tests."""
 
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -119,7 +120,7 @@ internal static class ShimLauncher
 
 
 class ShimBuilder:
-    """Compiles a single native Windows shim executable once and stamps <name>.exe shims."""
+    """Builds native Windows, Windows fallback, or POSIX shell CLI shims."""
 
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = Path(cache_dir)
@@ -152,7 +153,7 @@ class ShimBuilder:
         target_py: Path,
         python_exe: str | None = None,
     ) -> Path:
-        """Create `<dir_path>/<name>.exe` (or `.cmd` fallback) invoking `<target_py>`."""
+        """Create a platform-native CLI shim invoking `<target_py>`."""
         dir_path = Path(dir_path)
         dir_path.mkdir(parents=True, exist_ok=True)
         target_py = Path(target_py).resolve()
@@ -174,6 +175,17 @@ class ShimBuilder:
             shutil.copy2(self.template_exe, shim_exe)
             return shim_exe
 
+        if os.name != "nt":
+            shim_path = dir_path / name
+            shim_path.write_text(
+                "#!/bin/sh\n"
+                f"exec {shlex.quote(py_exec)} {shlex.quote(str(entry_py))} \"$@\"\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            shim_path.chmod(0o755)
+            return shim_path
+
         shim_cmd = dir_path / f"{name}.cmd"
         shim_cmd.write_text(
             f'@echo off\r\n"{py_exec}" "{entry_py}" %*\r\n',
@@ -183,7 +195,7 @@ class ShimBuilder:
 
 
 def strip_orca_from_path(path_value: str | None = None) -> str:
-    """Remove any directory containing a real `orca.exe` or `orca.cmd` from PATH."""
+    """Remove any directory containing a real or shimmed `orca` CLI from PATH."""
     raw = os.environ.get("PATH", "") if path_value is None else path_value
     kept: list[str] = []
     for entry in raw.split(os.pathsep):
@@ -191,7 +203,9 @@ def strip_orca_from_path(path_value: str | None = None) -> str:
         if not cleaned:
             continue
         p = Path(cleaned)
-        if (p / "orca.exe").is_file() or (p / "orca.cmd").is_file():
+        if (p / "orca.exe").is_file() or (p / "orca.cmd").is_file() or (
+            os.name != "nt" and (p / "orca").is_file()
+        ):
             continue
         kept.append(entry)
     return os.pathsep.join(kept)
